@@ -11,7 +11,9 @@
 # Что удаляется: службу и автозапуск (launchd), приложение, службу и этот скрипт
 # (/Library/Application Support/JetBox), каталоги службы, свои ключи DNS (scutil JetBox-*), квитанцию пакета;
 # у пользователей — ~/Library/Application Support/JetBox (настройки, журнал), кэши, данные веб-вида, настройки,
-# сохранённое состояние окна. Без --keep-state компьютер снимается с учёта в сети JetBox (deregister).
+# сохранённое состояние окна, токен приложения в связке ключей (Keychain, core/apptoken) — у пользователей,
+# которые сейчас вошли в систему (связка ключей остальных заперта; токен без JetBox бесполезен: пир снят).
+# Без --keep-state компьютер снимается с учёта в сети JetBox (deregister).
 #
 # JETBOX_UNINSTALL_ROOT — корень для тестов (testdata/test-uninstall.sh): все пути — от него, root не нужен.
 set -u
@@ -97,6 +99,15 @@ for u in $USERS; do
          "$h/Library/HTTPStorages/$BUNDLE_ID.binarycookies" \
          "$h/Library/Saved Application State/$BUNDLE_ID.savedState" \
          "$h/Library/Preferences/$BUNDLE_ID.plist"
+  # Токен приложения — в связке ключей пользователя: стирается только в его сеансе (вошёл в систему).
+  # Ждём не дольше 10 с: если macOS спросит разрешение в фоновом сеансе, ответить некому.
+  if [ -z "$R" ] && uid=$(id -u "$u" 2>/dev/null) && launchctl print "gui/$uid" >/dev/null 2>&1; then
+    launchctl asuser "$uid" sudo -H -u "$u" /usr/bin/security delete-generic-password \
+      -s net.jet-net.jetbox.app-token -a app_token >/dev/null 2>&1 &
+    kp=$!; n=0
+    while kill -0 "$kp" 2>/dev/null && [ $n -lt 10 ]; do sleep 1; n=$((n + 1)); done
+    kill "$kp" 2>/dev/null
+  fi
 done
 
 if [ "$KEEP" = 1 ]; then

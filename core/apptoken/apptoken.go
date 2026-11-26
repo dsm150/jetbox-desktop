@@ -105,9 +105,15 @@ type Memory struct {
 	Token   string
 	Has     bool
 	SaveErr error
+	LoadErr error // ответ Load (запертая связка ключей, DPAPI не расшифровал)
 }
 
-func (m *Memory) Load() (string, bool, error) { return m.Token, m.Has, nil }
+func (m *Memory) Load() (string, bool, error) {
+	if m.LoadErr != nil {
+		return "", false, m.LoadErr
+	}
+	return m.Token, m.Has, nil
+}
 func (m *Memory) Save(t string) error {
 	if m.SaveErr != nil {
 		return m.SaveErr

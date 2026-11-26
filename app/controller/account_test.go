@@ -444,3 +444,26 @@ func TestCabinetRequestsGoWithTunnelDown(t *testing.T) {
 		}
 	}
 }
+
+// Токен есть, но не прочитать (запертая связка ключей macOS, DPAPI): «Выйти» и «Удалить
+// аккаунт» не уходят молча в локальный выход и не стирают токен — экран ошибки, Кабинет не зовём.
+func TestTokenUnreadableNoSilentLocalExit(t *testing.T) {
+	for _, op := range []string{OpSignOut, OpDeleteAccount} {
+		e := &fakeEngine{box: flow.Box{Name: "Acme"}, hasBox: true}
+		tok := &apptoken.Memory{Token: testToken, Has: true, LoadErr: errors.New("keychain locked")}
+		cab := &fakeCabinet{}
+		c, _, _ := newAccount(e, cab, tok)
+		if op == OpSignOut {
+			c.SignOut(context.Background())
+		} else {
+			c.DeleteAccount(context.Background())
+		}
+		st := c.State()
+		if st.Screen != ScreenError || st.ErrorOp != op || st.ErrorKind != "TokenUnreadable" || st.Busy {
+			t.Fatalf("%s: %+v", op, st)
+		}
+		if e.count("Forget") != 0 || len(cab.calls) != 0 || !tok.Has {
+			t.Fatalf("%s: локальный выход или стирание токена: forget=%d calls=%v has=%v", op, e.count("Forget"), cab.calls, tok.Has)
+		}
+	}
+}

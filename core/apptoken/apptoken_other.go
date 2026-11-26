@@ -1,4 +1,4 @@
-//go:build !windows
+//go:build !windows && !darwin
 
 package apptoken
 
@@ -7,7 +7,7 @@ import (
 	"path/filepath"
 )
 
-// New — на macOS (и прочих) токен пока не хранится: Keychain — задача сессии macOS.
+// New — на этих ОС токен не хранится.
 func New(string) Store { return unsupported{} }
 
 // Dir — каталог токена (на этих ОС не используется).

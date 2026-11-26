@@ -298,7 +298,14 @@ func (c *Controller) LoginCode(ctx context.Context, input string) {
 // терялся вместе с туннелем («Не удалось выйти», хотя устройство отозвано — живая проверка
 // 26.11, ВМ 908). При отказе Кабинета туннель поднимается обратно, если был включён.
 func (c *Controller) SignOut(ctx context.Context) {
-	token, ok, _ := c.tokens.Load()
+	token, ok, err := c.tokens.Load()
+	if err != nil {
+		// Токен есть, но не прочитать (запертая связка ключей macOS, DPAPI не расшифровал):
+		// молча уйти в локальный выход и стереть токен нельзя — устройство в Кабинете осталось
+		// бы неотозванным. Экран «не удалось выйти»: «Повторить» или «Только на этом компьютере».
+		c.tokenUnreadable(OpSignOut, err)
+		return
+	}
 	if !ok || c.cabinet == nil {
 		c.Forget(ctx)
 		return
@@ -307,7 +314,7 @@ func (c *Controller) SignOut(ctx context.Context) {
 		return
 	}
 	wasOn := c.tunnelDownForCabinet(ctx)
-	err := c.cabinet.Revoke(ctx, token)
+	err = c.cabinet.Revoke(ctx, token)
 	switch k := cabinetapi.KindOf(err); {
 	case err == nil, k == cabinetapi.KindUnauthorized:
 		c.logf("выйти: Кабинет отозвал устройство (%v)", k)
@@ -330,7 +337,11 @@ func (c *Controller) SignOut(ctx context.Context) {
 // поддержку» (адрес из ответа); 502/429/сеть — ничего не тронуто, повторить можно вручную.
 // POST сам не повторяется. Без токена — ничего: окно открывает веб-страницу удаления.
 func (c *Controller) DeleteAccount(ctx context.Context) {
-	token, ok, _ := c.tokens.Load()
+	token, ok, err := c.tokens.Load()
+	if err != nil {
+		c.tokenUnreadable(OpDeleteAccount, err)
+		return
+	}
 	if !ok || c.cabinet == nil {
 		return
 	}
@@ -338,7 +349,7 @@ func (c *Controller) DeleteAccount(ctx context.Context) {
 		return
 	}
 	wasOn := c.tunnelDownForCabinet(ctx)
-	err := c.cabinet.DeleteAccount(ctx, token)
+	err = c.cabinet.DeleteAccount(ctx, token)
 	k := cabinetapi.KindOf(err)
 	switch {
 	case err == nil, k == cabinetapi.KindUnauthorized:
@@ -388,4 +399,15 @@ func (c *Controller) tunnelBack(ctx context.Context, wasOn bool) {
 	if err := c.eng.Reconnect(ctx); err != nil {
 		c.logf("кабинет: поднять туннель обратно: %v", err)
 	}
+}
+
+// tokenUnreadable — токен входа по почте не прочитать: экран ошибки операции, без Forget и без
+// стирания токена (он может прочитаться позже — «Повторить»).
+func (c *Controller) tokenUnreadable(op string, err error) {
+	c.logf("app token: не прочитать: %v", err)
+	c.update(func(s *State) {
+		s.Busy = false
+		clearError(s)
+		s.Screen, s.ErrorOp, s.ErrorKind, s.ErrorDetail = ScreenError, op, "TokenUnreadable", err.Error()
+	})
 }
