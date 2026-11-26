@@ -241,3 +241,13 @@ button.row[role="switch"]:focus-visible { outline: 2px solid var(--blue); outlin
   .shield-glyph, .shield-glyph.pop, .shield.action { animation: none; transition: none; }
   .shield.action:active:not(:disabled) { transform: none; }
 }
+/* Вход по рабочей почте. */
+.field { display: flex; flex-direction: column; gap: 6px; margin-top: 6px; font-size: 13px; color: var(--muted); }
+.field input { font: inherit; font-size: 16px; color: var(--fg); background: var(--card); border: 1px solid var(--line);
+  border-radius: 10px; padding: 11px 12px; user-select: text; -webkit-user-select: text; }
+.field input:focus { outline: 2px solid color-mix(in srgb, var(--blue) 55%, transparent); outline-offset: 0; border-color: var(--blue); }
+.field input[aria-invalid="true"] { border-color: var(--danger); }
+.field input.code { font-size: 22px; letter-spacing: .3em; text-align: center; font-variant-numeric: tabular-nums; }
+.field-error { color: var(--danger); font-size: 13px; }
+.dock.nobox .link { margin-top: 8px; font-weight: 600; }
+.selectable { user-select: text; -webkit-user-select: text; }

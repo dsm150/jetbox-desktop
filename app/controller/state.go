@@ -14,6 +14,10 @@ const (
 	ScreenOtherVPN       Screen = "other-vpn"
 	ScreenServiceMissing Screen = "service-missing"
 	ScreenError          Screen = "error"
+	// ScreenLogin — вход по рабочей почте: адрес, затем код из письма (State.Login).
+	ScreenLogin Screen = "login"
+	// ScreenAccountDeleted — «Аккаунт удалён» после account/delete.
+	ScreenAccountDeleted Screen = "account-deleted"
 )
 
 // Действие, на котором случился отказ (State.ErrorOp): по нему окно выбирает
@@ -23,9 +27,39 @@ const (
 	OpReconnect  = "reconnect"   // щит: включить защиту
 	OpDisconnect = "disconnect"  // щит: выключить защиту
 	OpChooseExit = "choose-exit" // выбор выхода
-	OpForget     = "forget"      // «Отвязать компьютер»
+	OpForget     = "forget"      // «Выйти только на этом компьютере» (снятие с учёта службой)
 	OpUninstall  = "uninstall"   // «Удалить JetBox…»
+	// OpSignOut — «Выйти»: Кабинет не отозвал устройство (ErrorKind — вид отказа cabinetapi);
+	// окно предлагает «Повторить» или «Выйти только на этом компьютере».
+	OpSignOut = "sign-out"
+	// OpDeleteAccount — «Удалить аккаунт» не прошло: LastOwner (State.Support) или сбой Кабинета.
+	OpDeleteAccount = "delete-account"
 )
+
+// Ошибки экрана входа по почте (LoginState.Error) — как EmailLoginForm.Error/CodeError Android.
+const (
+	LoginErrInvalid      = "invalid"       // адрес не похож на почту или 422
+	LoginErrUnavailable  = "unavailable"   // сеть, Кабинет не ответил или ответил не так
+	LoginErrTooMany      = "too-many"      // 429
+	LoginErrBadCode      = "bad-code"      // 401 bad_code (AttemptsLeft)
+	LoginErrNoAttempts   = "no-attempts"   // 401 attempts_left=0 — нужен новый код
+	LoginErrExpired      = "expired"       // 410 — нужен новый код
+	LoginErrUsed         = "used"          // 410 reason=used — нужен новый код
+	LoginErrDeviceLimit  = "device-limit"  // 409 device_limit
+	LoginErrNotAvailable = "not-available" // 409 not_available
+	LoginErrTryAgain     = "try-again"     // 502
+)
+
+// LoginState — экран входа по рабочей почте.
+type LoginState struct {
+	Step         string `json:"step"`  // "email" | "code"; пусто — экрана нет
+	Email        string `json:"email"` // адрес, на который ушёл код (и для «Указать другой адрес»)
+	Error        string `json:"error"` // LoginErr*; пусто — нет
+	AttemptsLeft int    `json:"attemptsLeft"`
+	ResendAt     int64  `json:"resendAt"` // unix-секунды: раньше «Прислать новый код» не работает
+	Sending      bool   `json:"sending"`  // login/request в пути
+	Verifying    bool   `json:"verifying"`
+}
 
 // Panel — панель дома.
 type Panel struct {
@@ -66,13 +100,13 @@ type Autostart struct {
 // State — всё, что рисует окно и трей. Ключа здесь нет — только маска.
 type State struct {
 	// Seq растёт с каждым изменением; окно отбрасывает состояние со Seq меньше уже показанного.
-	Seq         uint64 `json:"seq"`
-	Lang        string `json:"lang"`
-	Version     string `json:"version"`
-	Screen      Screen `json:"screen"`
-	Stage       string `json:"stage"` // registering | connecting | choosing-exit
-	BoxName     string `json:"boxName"`
-	LinkBoxName string `json:"linkBoxName"`
+	Seq         uint64          `json:"seq"`
+	Lang        string          `json:"lang"`
+	Version     string          `json:"version"`
+	Screen      Screen          `json:"screen"`
+	Stage       string          `json:"stage"` // registering | connecting | choosing-exit
+	BoxName     string          `json:"boxName"`
+	LinkBoxName string          `json:"linkBoxName"`
 	Host        string          `json:"host"`
 	KeyMask     string          `json:"keyMask"`
 	ExitName    string          `json:"exitName"`
@@ -87,4 +121,12 @@ type State struct {
 	OtherVPN    string          `json:"otherVpn"`
 	Busy        bool            `json:"busy"`
 	Panel       Panel           `json:"panel"`
+	// LoginAvailable — вход по рабочей почте есть (Кабинет подключён).
+	LoginAvailable bool       `json:"loginAvailable"`
+	Login          LoginState `json:"login"`
+	// HasAppToken — компьютер вошёл по почте: «Выйти» отзывает его в Кабинете, «Удалить
+	// аккаунт» — в приложении; без токена — выход на компьютере и веб-страница удаления.
+	HasAppToken bool `json:"hasAppToken"`
+	// Support — адрес поддержки из 409 last_owner («Удалить аккаунт»).
+	Support string `json:"support"`
 }

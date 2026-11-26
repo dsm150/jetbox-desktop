@@ -11,9 +11,11 @@ import (
 
 const key = "0EF79C2F-1A34-4B21-9C0D-1BF529332998"
 
+// payload и outcome — правила формата ссылки без подписи (как ответ verify, ParseTrusted);
+// подпись — signature_test.go.
 func payload(t *testing.T, raw string) Payload {
 	t.Helper()
-	p, out := Parse(raw)
+	p, out := ParseTrusted(raw)
 	if out != OK {
 		t.Fatalf("Parse(%q) = %v, want OK", raw, out)
 	}
@@ -21,7 +23,7 @@ func payload(t *testing.T, raw string) Payload {
 }
 
 func outcome(raw string) Outcome {
-	_, out := Parse(raw)
+	_, out := ParseTrusted(raw)
 	return out
 }
 
@@ -49,28 +51,6 @@ func TestHostAndSchemeAreCaseInsensitive(t *testing.T) {
 	payload(t, "JETBOX://CONNECT#k="+key)
 }
 
-func TestForeignHostIsNotOurs(t *testing.T) {
-	for _, raw := range []string{
-		"https://example.com/connect#k=" + key,
-		"https://box.jet-net.net.evil.com/connect#k=" + key,
-	} {
-		if outcome(raw) != NotOurs {
-			t.Errorf("%q: want NotOurs", raw)
-		}
-	}
-}
-
-func TestForeignPathIsNotOurs(t *testing.T) {
-	for _, raw := range []string{
-		"https://box.jet-net.net/#k=" + key,
-		"https://box.jet-net.net/connected#k=" + key,
-	} {
-		if outcome(raw) != NotOurs {
-			t.Errorf("%q: want NotOurs", raw)
-		}
-	}
-}
-
 func TestCustomSchemeMatchesUniversalLink(t *testing.T) {
 	frag := "#k=" + key + "&m=https%3A%2F%2Fnetbird.jet-net.net&e=box"
 	a := payload(t, "https://box.jet-net.net/connect"+frag)
@@ -89,7 +69,7 @@ func TestCustomSchemeWindowsVariants(t *testing.T) {
 }
 
 func TestForeignSchemeIsNotOurs(t *testing.T) {
-	for _, raw := range []string{"netbird://connect#k=" + key, "jetbox://disconnect#k=" + key} {
+	for _, raw := range []string{"netbird://connect#k=" + key, "ftp://box.jet-net.net/connect#k=" + key, "mailto:a@b.c#k=" + key} {
 		if outcome(raw) != NotOurs {
 			t.Errorf("%q: want NotOurs", raw)
 		}
@@ -199,45 +179,48 @@ func TestMalformedKeyIsBroken(t *testing.T) {
 	}
 }
 
-// Маска (LINK-CONTRACT §2.3) проверяется до нормализации: не https, без схемы, мусор —
-// «не на сервер JetBox», а не «повреждена».
-func TestNonHttpsManagementIsForeign(t *testing.T) {
-	for _, raw := range []string{
-		"jetbox://connect#k=" + key + "&m=http://mgmt.jet-net.net",
-		"jetbox://connect#k=" + key + "&m=mgmt.jet-net.net",
-		"jetbox://connect#k=" + key + "&m=javascript:alert(1)",
-	} {
-		if outcome(raw) != Foreign {
-			t.Errorf("%q: want Foreign", raw)
+// JetBox safety: у подписанной ссылки маски нет — любой сервер, но по тому же правилу адреса,
+// что служба (патч 0009): https://хост[:порт], хост из [a-z0-9.-] или IP, без пути. Вне правила —
+// повреждённая ссылка, к службе не идём.
+func TestOpenManagement(t *testing.T) {
+	ok := map[string]string{
+		"https://evil.example":                            "https://evil.example",
+		"https%3A%2F%2Fmgmt.other-server.example%3A33073": "https://mgmt.other-server.example:33073",
+		"HTTPS://Mgmt.Example.":                           "https://mgmt.example",
+		"https://mgmt.example/":                           "https://mgmt.example",
+		"%20https://mgmt.example%20":                      "https://mgmt.example",
+		"https://mgmt.example:0443":                       "https://mgmt.example:443",
+		"https://1.2.3.4:443/":                            "https://1.2.3.4:443",
+		"https://[2001:db8::1]:33073":                     "https://[2001:db8::1]:33073",
+		"https://xn--80ak6aa92e.example":                  "https://xn--80ak6aa92e.example",
+	}
+	for m, want := range ok {
+		if got := payload(t, "jetbox://connect#k="+key+"&m="+m).ManagementURL; got != want {
+			t.Errorf("%q: %q, want %q", m, got, want)
 		}
 	}
-}
-
-// m вне маски — Foreign до любого действия; без m — management по умолчанию (в маске).
-func TestManagementMaskInParse(t *testing.T) {
-	if outcome("jetbox://connect#k="+key) != OK {
-		t.Error("без m — OK")
-	}
-	for _, m := range []string{
-		"https://evil.example",
-		"https://netbird.jet-net.net/api",      // путь: normalizedManagement бы пропустил
-		"https%3A%2F%2Fevil.example",           // после percent-decoding — чужой
-		"https://jet-net.net",                  // сам домен
-		"https://netbird.jet-net.net.evil.com", // наш хост в начале чужого
-		"https://1.2.3.4",
-		"https://netbird.jet-net.net:",
+	for name, m := range map[string]string{
+		"http":         "http://mgmt.example",
+		"путь":         "https://netbird.jet-net.net/api",
+		"путь со /":    "https://netbird.jet-net.net/api/",
+		"_ в хосте":    "https://mgmt_1.example",
+		"userinfo":     "https://u:p@mgmt.example",
+		"query":        "https://mgmt.example?q=1",
+		"пустой query": "https://mgmt.example?",
+		"фрагмент":     "https://mgmt.example%23x",
+		"без схемы":    "mgmt.example",
+		"другая схема": "ftp://mgmt.example",
+		"javascript":   "javascript:alert(1)",
+		"пустой хост":  "https://",
+		"двоеточие":    "https://mgmt.example:",
+		"порт 0":       "https://mgmt.example:0",
+		"порт велик":   "https://mgmt.example:70000",
+		"пустая метка": "https://mgmt..example",
+		"не punycode":  "https://%D0%BA%D0%B0%D1%84%D0%B5.example",
 	} {
-		raw := "jetbox://connect#k=" + key + "&m=" + m
-		if got := outcome(raw); got != Foreign {
-			t.Errorf("%q: %v, want Foreign", raw, got)
+		if got := outcome("jetbox://connect#k=" + key + "&m=" + m); got != Broken {
+			t.Errorf("%s (%q): %v, want Broken", name, m, got)
 		}
-	}
-	// Ключ испорчен — Broken раньше маски.
-	if got := outcome("jetbox://connect#k=bad&m=https://evil.example"); got != Broken {
-		t.Errorf("испорченный ключ: %v, want Broken", got)
-	}
-	if p := payload(t, "jetbox://connect#k="+key+"&m=https%3A%2F%2Fbox2.jet-net.net%3A33073"); p.ManagementURL != "https://box2.jet-net.net:33073" {
-		t.Errorf("закодированный m в маске: %q", p.ManagementURL)
 	}
 }
 
@@ -384,7 +367,7 @@ func TestKeyFingerprint(t *testing.T) {
 func TestNoDefaultExit(t *testing.T) {
 	base := "jetbox://connect#k=1EF79C2F-1A34-4B21-9C0D-1BF529332998&m=https%3A%2F%2Fnetbird.jet-net.net&t=tok"
 	for raw, want := range map[string]bool{base + "&x=0": true, base + "&X=0": true, base + "&x=1": false, base: false} {
-		p, out := Parse(raw)
+		p, out := ParseTrusted(raw)
 		if out != OK || p.NoDefaultExit != want {
 			t.Errorf("%s: %v %v", raw, out, p.NoDefaultExit)
 		}

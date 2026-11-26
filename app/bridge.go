@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log"
 	"runtime"
+	"strings"
 	"sync"
 	"time"
 
@@ -13,6 +14,7 @@ import (
 	"github.com/wailsapp/wails/v3/pkg/events"
 
 	"github.com/dsm150/jetbox-desktop/app/controller"
+	"github.com/dsm150/jetbox-desktop/core/jetboxlink"
 )
 
 const (
@@ -338,6 +340,14 @@ func (b *bridge) onCmd(e *application.CustomEvent) {
 		_ = b.app.Browser.OpenURL(siteURL)
 	case "uninstall":
 		go b.uninstall()
+	case "openAccountDelete":
+		// «Удалить аккаунт» без токена (подключение по ссылке) — веб-страница Кабинета.
+		_ = b.app.Browser.OpenURL(jetboxlink.AccountDeleteURL)
+	case "openSupport":
+		// «Написать» при 409 last_owner: адрес — из ответа Кабинета (State.Support), не из окна.
+		if addr := b.ctl.State().Support; supportAddr(addr) {
+			_ = b.app.Browser.OpenURL("mailto:" + addr)
+		}
 	default:
 		go b.exec(c.Cmd, c.Arg)
 	}
@@ -415,8 +425,24 @@ func (b *bridge) dispatch(ctx context.Context, cmd, arg string) {
 		if toggleWanted(arg, c.State()) {
 			c.Toggle(ctx)
 		}
-	case "forget":
+	case "forget": // «Выйти только на этом компьютере»
 		c.Forget(ctx)
+	case "signOut":
+		c.SignOut(ctx)
+	case "deleteAccount":
+		c.DeleteAccount(ctx)
+	case "loginStart":
+		c.LoginStart()
+	case "loginCancel":
+		c.LoginCancel()
+	case "loginChangeEmail":
+		c.LoginChangeEmail()
+	case "loginEmail": // почта и код — в журнал не пишутся (onCmd пишет только имя команды)
+		c.LoginEmail(ctx, arg)
+	case "loginCode":
+		c.LoginCode(ctx, arg)
+	case "loginResend":
+		c.LoginResend(ctx)
 	case "setAutostart":
 		if on, ok := onOff(arg); ok {
 			b.setAutostart(on)
@@ -428,6 +454,12 @@ func (b *bridge) dispatch(ctx context.Context, cmd, arg string) {
 	case "dismiss":
 		c.Dismiss()
 	}
+}
+
+// supportAddr — адрес поддержки годится для mailto: одна почта без пробелов, двоеточий и
+// параметров (поле приходит из сети).
+func supportAddr(addr string) bool {
+	return addr != "" && controller.ValidEmail(addr) && !strings.ContainsAny(addr, ":?&#/\\<>\"'")
 }
 
 // pollForever — панель дома: опрос службы раз в 3 с.

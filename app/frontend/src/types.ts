@@ -1,6 +1,20 @@
 export type Screen =
   | "nobox" | "ready" | "switch" | "progress" | "home"
-  | "choose-exit" | "other-vpn" | "service-missing" | "error";
+  | "choose-exit" | "other-vpn" | "service-missing" | "error" | "login" | "account-deleted";
+
+/** Экран входа по рабочей почте (controller.LoginState). */
+export interface Login {
+  /** "email" | "code"; "" — экрана нет. */
+  step: string;
+  email: string;
+  /** invalid | unavailable | too-many | bad-code | no-attempts | expired | used | device-limit | not-available | try-again */
+  error: string;
+  attemptsLeft: number;
+  /** unix-секунды: раньше «Прислать новый код» не работает. */
+  resendAt: number;
+  sending: boolean;
+  verifying: boolean;
+}
 
 export interface Panel {
   serviceUp: boolean;
@@ -51,11 +65,18 @@ export interface State {
   autostart: { supported: boolean; enabled: boolean };
   candidates: ExitCandidate[] | null;
   errorKind: string;
-  /** На каком действии отказ: connect | reconnect | disconnect | choose-exit | forget. */
+  /** На каком действии отказ: connect | reconnect | disconnect | choose-exit | forget | sign-out | delete-account. */
   errorOp: string;
   errorDetail: string;
   canRetry: boolean;
   otherVpn: string;
   busy: boolean;
   panel: Panel;
+  /** Вход по рабочей почте есть. */
+  loginAvailable: boolean;
+  login: Login;
+  /** Вход был по почте: «Выйти» отзывает компьютер в Кабинете, «Удалить аккаунт» — в приложении. */
+  hasAppToken: boolean;
+  /** Адрес поддержки из отказа «единственный владелец». */
+  support: string;
 }

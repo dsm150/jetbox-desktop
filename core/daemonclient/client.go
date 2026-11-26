@@ -129,7 +129,7 @@ func (c *Client) configure(ctx context.Context, id, username, managementURL, ifa
 	if port != 0 {
 		req.WireguardPort = &port
 	}
-	_, err := c.c.SetConfig(ctx, req)
+	_, err := c.c.SetConfig(linkContext(ctx), req)
 	return err
 }
 
@@ -265,7 +265,7 @@ func (c *Client) LoginProfile(ctx context.Context, id, username, setupKey, manag
 	if err != nil {
 		return false, err
 	}
-	resp, err := c.c.Login(ctx, &proto.LoginRequest{SetupKey: setupKey, ManagementUrl: managementURL,
+	resp, err := c.c.Login(linkContext(ctx), &proto.LoginRequest{SetupKey: setupKey, ManagementUrl: managementURL,
 		Hostname: platform.DeviceName, ProfileName: &id, Username: &username})
 	if err != nil {
 		return false, err
@@ -319,7 +319,7 @@ func (c *Client) SetDisableAutoConnect(ctx context.Context, disable bool) error 
 // (для ссылки с ключом такого быть не должно). Имя устройства передаётся всегда, в том числе
 // при повторном входе без ключа: служба не отправляет системное имя компьютера.
 func (c *Client) Login(ctx context.Context, setupKey, managementURL string) (needsBrowser bool, err error) {
-	resp, err := c.c.Login(ctx, &proto.LoginRequest{SetupKey: setupKey, ManagementUrl: managementURL, Hostname: platform.DeviceName})
+	resp, err := c.c.Login(linkContext(ctx), &proto.LoginRequest{SetupKey: setupKey, ManagementUrl: managementURL, Hostname: platform.DeviceName})
 	if err != nil {
 		return false, err
 	}

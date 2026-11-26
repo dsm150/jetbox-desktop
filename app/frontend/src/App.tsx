@@ -4,7 +4,8 @@ import type { State } from "./types";
 import { NoBox, Ready } from "./screens/Onboarding";
 import { Progress } from "./screens/Progress";
 import { Home } from "./screens/Home";
-import { ChooseExit, ErrorScreen, OtherVPN, ServiceMissing, SwitchBox } from "./screens/Dialogs";
+import { AccountDeleted, ChooseExit, ErrorScreen, OtherVPN, ServiceMissing, SwitchBox } from "./screens/Dialogs";
+import { Login } from "./screens/Login";
 import { About } from "./screens/About";
 import { Settings } from "./screens/Settings";
 
@@ -62,5 +63,9 @@ export default function App() {
       return <ServiceMissing s={s} />;
     case "error":
       return <ErrorScreen s={s} />;
+    case "login":
+      return <Login s={s} />;
+    case "account-deleted":
+      return <AccountDeleted s={s} />;
   }
 }

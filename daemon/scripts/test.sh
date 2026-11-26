@@ -48,12 +48,20 @@ if cmp -s "$REPO/core/jetboxlink/testdata/mgmt-mask.json" "$T/client/server/test
 else
   bad "client/server/testdata/jetbox-mgmt-mask.json разошёлся с core/jetboxlink/testdata/mgmt-mask.json"
 fi
+# Векторы подписи ссылки (патч 0009) — копия общих (core/jetboxlink); разойтись не должны.
+if cmp -s "$REPO/core/jetboxlink/testdata/link-signature-vectors.json" "$T/client/server/testdata/jetbox-link-signature-vectors.json"; then
+  echo "  векторы подписи ссылки — те же, что у приложения"
+else
+  bad "client/server/testdata/jetbox-link-signature-vectors.json разошёлся с core/jetboxlink/testdata/link-signature-vectors.json"
+fi
 # Пакет dns целиком не гоняем: его darwin-тесты пишут в scutil (DNS этого мака).
 run unit go test -count=1 ./client/internal/updater/... ./client/system/ ./client/jetboxbrand/ \
   ./client/internal/profilemanager/ ./client/internal/portforward/ ./client/mdm/ \
   ./client/internal/daemonaddr/ ./client/ssh/config/ ./client/iface/device/ ./client/server/
 run dns-jetbox go test -count=1 -run Jetbox -v ./client/internal/dns/
 
+# Открытые части ключей «JetBox safety» (0009): основной, резервный.
+LINK_KEYS='prLMY2riAVq0e1nuydlSO3FOFedlsNvxjKXsHUl8/Tg=,Lr8e8586oEZnBZqS678ipTemL050ha5OUIG6mqGyLu0='
 for os in darwin windows; do
   step "3. флаги -X сборки $os доходят до пакетов"
   if [ "$os" = windows ]; then G=$WINDOWS_GUID; else G=""; fi
@@ -63,6 +71,8 @@ for os in darwin windows; do
   grep -q -- '--- PASS: TestBuildValues' "$LOG/x-$os.log" || bad "TestBuildValues не прошёл для $os"
   # Маска management (0008) — значение сборки обязано быть и дойти (TestBuildValues сверяет значение).
   brand_lines "$os" | grep -qx 'AllowedManagementSuffix=.jet-net.net' || bad "в brand.env нет AllowedManagementSuffix=.jet-net.net для $os"
+  # Ключи «JetBox safety» (0009) — ровно основной и резервный; TestBuildValues сверяет, что -X дошёл.
+  brand_lines "$os" | grep -qx "LinkSigningKeys=$LINK_KEYS" || bad "в brand.env нет LinkSigningKeys=<основной>,<резервный> для $os"
   if [ "$os" = windows ]; then
     grep -q -- '--- PASS: TestJetboxWindowsGUIDFlag' "$LOG/x-$os.log" || bad "GUID адаптера не дошёл"
   fi

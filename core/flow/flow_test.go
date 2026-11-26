@@ -19,6 +19,7 @@ import (
 	"github.com/dsm150/jetbox-desktop/core/daemonclient"
 	"github.com/dsm150/jetbox-desktop/core/exitpick"
 	"github.com/dsm150/jetbox-desktop/core/jetboxlink"
+	"github.com/dsm150/jetbox-desktop/core/jetboxlink/linktest"
 )
 
 const key = "0EF79C2F-1A34-4B21-9C0D-1BF529332998"
@@ -66,6 +67,7 @@ type fakeDaemon struct {
 	configureErr error                           // ответ Configure
 	loginHook    func(ctx context.Context) error // если задан — вместо loginErr
 	configured   []string                        // в какие профили писал Configure/ConfigureProfile
+	links        []string                        // daemonclient.LinkFrom у Configure*/Login* по порядку
 }
 
 func (f *fakeDaemon) Status(context.Context) (*proto.StatusResponse, error) {
@@ -83,14 +85,16 @@ func (f *fakeDaemon) Status(context.Context) (*proto.StatusResponse, error) {
 	return &proto.StatusResponse{Status: st, FullStatus: &proto.FullStatus{
 		ManagementState: &proto.ManagementState{URL: f.mgmt}}}, nil
 }
-func (f *fakeDaemon) Configure(_ context.Context, mgmt, iface string, port int64) error {
+func (f *fakeDaemon) Configure(ctx context.Context, mgmt, iface string, port int64) error {
+	f.links = append(f.links, daemonclient.LinkFrom(ctx))
 	f.calls = append(f.calls, "Configure "+mgmt+" "+iface)
 	if f.configureErr == nil {
 		f.configured = append(f.configured, f.activeID())
 	}
 	return f.configureErr
 }
-func (f *fakeDaemon) ConfigureProfile(_ context.Context, id, _, mgmt, iface string, port int64) error {
+func (f *fakeDaemon) ConfigureProfile(ctx context.Context, id, _, mgmt, iface string, port int64) error {
+	f.links = append(f.links, daemonclient.LinkFrom(ctx))
 	f.calls = append(f.calls, "ConfigureProfile "+id+" "+mgmt+" "+iface)
 	if f.configureErr == nil {
 		f.configured = append(f.configured, id)
@@ -109,6 +113,7 @@ func (f *fakeDaemon) Login(ctx context.Context, k, mgmt string) (bool, error) {
 	return f.doLogin(ctx, k)
 }
 func (f *fakeDaemon) doLogin(ctx context.Context, k string) (bool, error) {
+	f.links = append(f.links, daemonclient.LinkFrom(ctx))
 	f.loginKeys = append(f.loginKeys, k)
 	browser, err := f.browser, f.loginErr
 	if f.loginHook != nil {
@@ -250,11 +255,48 @@ var demoNets = []exitpick.Network{{ID: "sv-demo-exit", Range: "0.0.0.0/0, ::/0"}
 
 func link(t *testing.T, raw string) jetboxlink.Payload {
 	t.Helper()
-	p, out := jetboxlink.Parse(raw)
+	p, out := jetboxlink.ParseTrusted(raw) // правила формата; подпись — TestSignedLinkGoesToDaemon
 	if out != jetboxlink.OK {
 		t.Fatal(raw)
 	}
 	return p
+}
+
+// JetBox safety: фрагмент подписанной ссылки идёт в службу с Configure и Login (метаданные
+// jetbox-link ставит daemonclient); ссылка без подписи — без него.
+func TestSignedLinkGoesToDaemon(t *testing.T) {
+	raw := linktest.Sign(demoLink)
+	p, out := jetboxlink.ParseWith(raw, jetboxlink.ParseOptions{Keys: linktest.Keys()})
+	if out != jetboxlink.OK || !p.Signed() {
+		t.Fatal(out)
+	}
+	d := &fakeDaemon{status: "NeedsLogin", nets: demoNets}
+	f, _ := newFlow(t, d)
+	if _, err := f.Connect(context.Background(), p, Options{}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if len(d.links) != 2 || d.links[0] != p.Fragment || d.links[1] != p.Fragment {
+		t.Fatalf("links %q", d.links)
+	}
+	// Замена подключения (новый профиль): ConfigureProfile и LoginProfile — тоже с ним.
+	other := linktest.Sign("jetbox://connect#k=1EF79C2F-1A34-4B21-9C0D-1BF529332998&m=https%3A%2F%2Fmgmt.other.example&e=sv-x&n=X")
+	q, _ := jetboxlink.ParseWith(other, jetboxlink.ParseOptions{Keys: linktest.Keys()})
+	d.links = nil
+	if _, err := f.Connect(context.Background(), q, Options{ConfirmSwitch: true}, nil); err != nil {
+		t.Fatal(err, d.calls)
+	}
+	if len(d.links) != 2 || d.links[0] != q.Fragment || d.links[1] != q.Fragment {
+		t.Fatalf("links замены %q, calls %v", d.links, d.calls)
+	}
+	// Без подписи — пусто.
+	d2 := &fakeDaemon{status: "NeedsLogin", nets: demoNets}
+	f2, _ := newFlow(t, d2)
+	if _, err := f2.Connect(context.Background(), link(t, demoLink), Options{}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if len(d2.links) != 2 || d2.links[0] != "" || d2.links[1] != "" {
+		t.Fatalf("links без подписи %q", d2.links)
+	}
 }
 
 func newFlow(t *testing.T, d *fakeDaemon) (*Flow, *Store) {

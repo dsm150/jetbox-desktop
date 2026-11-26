@@ -7,23 +7,34 @@
 package jetboxlink
 
 import (
+	"crypto/ed25519"
 	"crypto/sha256"
 	"encoding/hex"
+	"net"
 	"net/url"
 	"regexp"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 )
 
 const (
-	// UniversalLinkHost — домен Кабинета.
+	// UniversalLinkHost — домен Кабинета (ссылки он выдаёт на нём; приложение принимает
+	// подписанную ссылку с любым хостом).
 	UniversalLinkHost = "box.jet-net.net"
-	// UniversalLinkPath — путь ссылки (`/connect` и `/connect/*`).
+	// UniversalLinkPath — путь ссылки Кабинета (`/connect`).
 	UniversalLinkPath = "/connect"
 	// CustomScheme — своя схема; на компьютере это основной вход.
 	CustomScheme = "jetbox"
 	// DefaultManagementURL — страховка для старых ссылок без `m=`.
 	DefaultManagementURL = "https://netbird.jet-net.net"
+	// AppAPIBase — API приложения в Кабинете (вход по рабочей почте, «Выйти», «Удалить аккаунт»;
+	// контракт — VPN_Box docs/product/06-cabinet.md, «2а. API приложения: вход по email»).
+	// Один адрес на сборку, как JetBoxConfig.APP_API_BASE в Android.
+	AppAPIBase = "https://box.jet-net.net/api/app/v1/"
+	// AccountDeleteURL — веб-страница удаления аккаунта для подключённых по ссылке (токена
+	// приложения нет), как JetBoxConfig.ACCOUNT_DELETE_URL в Android.
+	AccountDeleteURL = "https://box.jet-net.net/account/delete"
 )
 
 // Payload — полезная нагрузка ссылки.
@@ -46,7 +57,23 @@ type Payload struct {
 	// NoDefaultExit — `x=0` (LINK-CONTRACT 1.2 §2.10): после подключения выход не включать
 	// и не выбирать; любое другое значение или отсутствие — обычный выбор выхода (§4.3).
 	NoDefaultExit bool
+	// Fragment — исходный фрагмент ссылки (всё после `#`, как пришёл, с `s`), только у ссылки
+	// с верной подписью JetBox safety: служба проверяет подпись сама (патч 0009, метаданные
+	// gRPC `jetbox-link`, core/daemonclient.WithLink). СЕКРЕТ — в нём setup key: в журнал не
+	// писать, на диск не класть, живёт в памяти на время подключения.
+	Fragment string
 }
+
+// String — без ключа и фрагмента: Payload нельзя случайно напечатать целиком.
+func (p Payload) String() string {
+	return "jetboxlink.Payload{" + p.ManagementURL + " key " + p.MaskedKey() + "}"
+}
+
+// GoString — то же для %#v.
+func (p Payload) GoString() string { return p.String() }
+
+// Signed — у ссылки была верная подпись JetBox safety.
+func (p Payload) Signed() bool { return p.Fragment != "" }
 
 // Outcome — исход разбора.
 type Outcome int
@@ -58,10 +85,11 @@ const (
 	Broken
 	// OK — ссылка наша и разобрана.
 	OK
-	// Foreign — ссылка наша по виду, но management (`m`) вне маски *ManagementSuffix
-	// (LINK-CONTRACT §2.3, план 1.0.6): «Ссылка ведёт не на сервер JetBox» до любого
-	// действия и до вопроса о замене, в службу не идём.
-	Foreign
+	// Unsigned — JetBox safety: у ссылки нет подписи `s`, она неверна или в ссылке повтор
+	// параметра. «Эта ссылка не от JetBox» до любого действия и до вопроса о замене, в
+	// службу не идём (как Android 1.0.6 и iOS 25). Подписанной ссылке разрешён любой сервер
+	// в `m` (решение владельца 26.11.2026, как на телефонах): маски в приложении больше нет.
+	Unsigned
 )
 
 var uuidRe = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
@@ -177,18 +205,34 @@ func Fingerprint(secret string) string {
 	return hex.EncodeToString(sum[:16])
 }
 
-// Parse разбирает ссылку: `jetbox://connect#…` или `https://box.jet-net.net/connect#…`.
-func Parse(raw string) (Payload, Outcome) {
+// Parse разбирает ссылку `jetbox://…#…` или `https://…#…` (хост и путь любые) с проверкой
+// подписи JetBox safety открытыми ключами PublicKeys.
+func Parse(raw string) (Payload, Outcome) { return ParseWith(raw, ParseOptions{}) }
+
+// ParseTrusted — ссылка из ответа `login/verify` (TLS, наш Кабинет): подпись не нужна, как
+// `handle(url, trusted = true)` в Android. Fragment заполняется, только если подпись всё же
+// верна (Кабинет подписывает и connect_url) — тогда её проверит и служба.
+func ParseTrusted(raw string) (Payload, Outcome) { return ParseWith(raw, ParseOptions{Trusted: true}) }
+
+// ParseOptions — ключи подписи (nil — PublicKeys; тестам — тестовый ключ векторов) и
+// доверенный источник (ответ verify).
+type ParseOptions struct {
+	Keys    []ed25519.PublicKey
+	Trusted bool
+}
+
+// ParseWith — Parse с ключами и доверием из opts. Порядок проверок — как Android 1.0.6:
+// нет фрагмента или ключа `k` — не наша; подпись — Unsigned; кривой ключ или адрес
+// management — Broken.
+func ParseWith(raw string, opts ParseOptions) (Payload, Outcome) {
 	raw = strings.TrimSpace(raw)
-	u, err := url.Parse(raw)
-	if err != nil || !isJetBoxURL(u) {
+	if !isJetBoxURL(raw) {
 		return Payload{}, NotOurs
 	}
 
-	// RawFragment есть, только если фрагмент нельзя восстановить из Fragment
-	// без потерь; EscapedFragment отдаёт исходную закодированную строку.
+	// Фрагмент — как он есть в исходной строке (после первого `#`): по нему считается подпись.
 	// Декодируем сами, по одному разу на значение — как percentEncodedFragment в iOS.
-	frag := u.EscapedFragment()
+	_, frag, _ := strings.Cut(raw, "#")
 	if frag == "" {
 		return Payload{}, NotOurs
 	}
@@ -199,22 +243,23 @@ func Parse(raw string) (Payload, Outcome) {
 	if key == "" {
 		return Payload{}, NotOurs
 	}
+	keys := opts.Keys
+	if keys == nil {
+		keys = PublicKeys()
+	}
+	signed := VerifyFragment(frag, keys)
+	if !signed && !opts.Trusted {
+		return Payload{}, Unsigned
+	}
 	if !IsValidSetupKey(key) {
 		return Payload{}, Broken
 	}
-
-	// Маска — к заданному m как есть (после percent-decoding), до нормализации: та
-	// пропускает путь, а маска его запрещает. Пустой m — DefaultManagementURL, он в маске.
-	if m := params["m"]; m != "" && !AllowedManagement(m) {
-		return Payload{}, Foreign
-	}
-
-	mgmt, ok := normalizedManagement(params["m"])
+	mgmt, ok := openManagement(params["m"])
 	if !ok {
 		return Payload{}, Broken
 	}
 
-	return Payload{
+	p := Payload{
 		SetupKey:      key,
 		ManagementURL: mgmt,
 		ExitNode:      params["e"],
@@ -222,7 +267,11 @@ func Parse(raw string) (Payload, Outcome) {
 		DeviceToken:   params["t"],
 		Platform:      params["p"],
 		NoDefaultExit: params["x"] == "0",
-	}, OK
+	}
+	if signed {
+		p.Fragment = frag
+	}
+	return p, OK
 }
 
 // IsValidSetupKey — формат NetBird: ровно 36 символов и валидный UUID.
@@ -230,21 +279,20 @@ func IsValidSetupKey(key string) bool {
 	return len(key) == 36 && uuidRe.MatchString(key)
 }
 
-func isJetBoxURL(u *url.URL) bool {
+// isJetBoxURL — своя схема или https/http с ЛЮБЫМ хостом и путём (решение владельца 26.11.2026,
+// как isJetBoxUrl Android с JetBox safety): ссылкой подключения её делает фрагмент с ключом `k`
+// и верной подписью. Фрагмент и query отрезаются до разбора: хвосты мессенджеров в query
+// (`?utm=a|b c`) не делают ссылку «чужой». Windows отдаёт и `jetbox:connect#…` (opaque).
+func isJetBoxURL(raw string) bool {
+	head, _, _ := strings.Cut(raw, "#")
+	head, _, _ = strings.Cut(head, "?")
+	u, err := url.Parse(head)
+	if err != nil {
+		return false
+	}
 	switch strings.ToLower(u.Scheme) {
-	case CustomScheme:
-		// jetbox://connect#… — хост `connect`. Встречается и jetbox:connect#…
-		// (без слэшей), его Windows иногда отдаёт как opaque.
-		if strings.EqualFold(u.Host, "connect") {
-			return true
-		}
-		return strings.EqualFold(strings.TrimSuffix(u.Opaque, "/"), "connect")
-	case "https":
-		if !strings.EqualFold(u.Hostname(), UniversalLinkHost) {
-			return false
-		}
-		path := strings.ToLower(u.Path)
-		return path == UniversalLinkPath || strings.HasPrefix(path, UniversalLinkPath+"/")
+	case CustomScheme, "https", "http":
+		return true
 	}
 	return false
 }
@@ -268,34 +316,76 @@ func parameters(fragment string) map[string]string {
 		if _, dup := result[name]; dup {
 			continue
 		}
-		if dec, err := url.PathUnescape(value); err == nil {
-			value = dec
-		}
-		result[name] = strings.TrimSpace(value)
+		result[name] = strings.TrimSpace(percentDecode(value))
 	}
 	return result
 }
 
-// normalizedManagement: только https, обязателен хост, хвостовой слэш срезаем.
-// Пустое значение и отсутствие параметра — дефолт приложения.
-func normalizedManagement(value string) (string, bool) {
+// percentDecode — `%XX` в байты, затем строгий UTF-8; `+` остаётся плюсом. Битый `%` или
+// невалидный UTF-8 — исходная строка (как percentDecode в Android и removingPercentEncoding
+// в iOS). Одно и то же декодирование для разбора и для сообщения подписи.
+func percentDecode(raw string) string {
+	if !strings.Contains(raw, "%") {
+		return raw
+	}
+	dec, err := url.PathUnescape(raw)
+	if err != nil || !utf8.ValidString(dec) {
+		return raw
+	}
+	return dec
+}
+
+// openManagement — адрес management подписанной ссылки по тому же правилу, что служба (патч 0009,
+// jetboxParseManagement): только `https://хост[:порт]`; хост — имя из `[a-z0-9.-]` без пустых меток
+// (IDN — только punycode) или IP-адрес; без логина, пути (кроме «/»), query и фрагмента; порт 1–65535.
+// Маски *.jet-net.net нет (решение владельца 26.11.2026). Нормализуется: пробелы по краям,
+// регистр, одна завершающая точка хоста (находка Android), «/» в конце, ведущие нули порта.
+// Пусто — сервер по умолчанию. Не по правилу — false: ссылка повреждена, к службе не идём.
+func openManagement(value string) (string, bool) {
+	value = strings.TrimSpace(value)
 	if value == "" {
 		return DefaultManagementURL, true
 	}
 	u, err := url.Parse(value)
-	if err != nil || !strings.EqualFold(u.Scheme, "https") || u.Hostname() == "" {
+	if err != nil || u.Scheme != "https" || u.User != nil || u.Opaque != "" {
 		return "", false
 	}
-	// Одна завершающая точка FQDN срезается: в службу уходит адрес без неё (находка Android).
-	normalized := "https://" + strings.TrimSuffix(strings.ToLower(u.Hostname()), ".")
-	if port := u.Port(); port != "" {
-		if _, err := strconv.Atoi(port); err != nil {
+	if u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || strings.Contains(value, "#") {
+		return "", false
+	}
+	if u.Path != "" && u.Path != "/" {
+		return "", false
+	}
+	if strings.HasSuffix(u.Host, ":") { // «host:» — двоеточие без порта
+		return "", false
+	}
+	port := ""
+	if p := u.Port(); p != "" {
+		n, err := strconv.Atoi(p)
+		if err != nil || n < 1 || n > 65535 {
 			return "", false
 		}
-		normalized += ":" + port
+		port = ":" + strconv.Itoa(n)
 	}
-	if p := u.Path; p != "" && p != "/" {
-		normalized += strings.TrimSuffix(p, "/")
+	host := strings.TrimSuffix(strings.ToLower(u.Hostname()), ".")
+	if host == "" {
+		return "", false
 	}
-	return normalized, true
+	if ip := net.ParseIP(host); ip != nil {
+		if strings.Contains(host, ":") {
+			return "https://[" + host + "]" + port, true
+		}
+		return "https://" + host + port, true
+	}
+	for _, r := range host {
+		if !(r >= 'a' && r <= 'z' || r >= '0' && r <= '9' || r == '-' || r == '.') {
+			return "", false
+		}
+	}
+	for _, label := range strings.Split(host, ".") {
+		if label == "" {
+			return "", false
+		}
+	}
+	return "https://" + host + port, true
 }

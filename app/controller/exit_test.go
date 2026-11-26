@@ -12,10 +12,11 @@ import (
 
 	"github.com/dsm150/jetbox-desktop/core/exitpick"
 	"github.com/dsm150/jetbox-desktop/core/flow"
+	"github.com/dsm150/jetbox-desktop/core/jetboxlink/linktest"
 )
 
 // Ссылка аккаунта ROOT — без e: 8 выходов и сети клиентов.
-const rootLink = "jetbox://connect#k=" + key + "&m=https%3A%2F%2Fnetbird.jet-net.net&n=ROOT"
+var rootLink = linktest.Sign("jetbox://connect#k=" + key + "&m=https%3A%2F%2Fnetbird.jet-net.net&n=ROOT")
 
 var rootExits = []string{"exit-1", "exit-2", "exit-3", "exit-4", "exit-5", "exit-6", "exit-7", "exit-8"}
 
@@ -71,7 +72,7 @@ func (p *probeRec) probe(_ context.Context, ip string) (time.Duration, error) {
 func newExitCtl(e *fakeEngine, s *fakeStatus) (*Controller, *testClock, *probeRec) {
 	clk := &testClock{now: time.Unix(1800000000, 0)}
 	p := &probeRec{}
-	c := New(e, s, p.probe, func(State) {}, "ru", "1.0.0", Options{Now: clk.Now})
+	c := New(e, s, p.probe, func(State) {}, "ru", "1.0.0", withKeys(Options{Now: clk.Now}))
 	return c, clk, p
 }
 

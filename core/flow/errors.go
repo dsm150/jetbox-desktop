@@ -32,13 +32,13 @@ const (
 	// прав администратора». Нормальный путь приложения его не встречает — защита от
 	// расхождения правил ссылки и службы.
 	KindNeedsAdmin
-	// KindLinkForeign — ссылка ведёт не на сервер JetBox (m вне маски, jetboxlink.Foreign).
-	KindLinkForeign
+	// KindLinkUnsigned — ссылка не от JetBox: нет верной подписи JetBox safety (jetboxlink.Unsigned).
+	KindLinkUnsigned
 )
 
 var kindNames = [...]string{"None", "Unknown", "ServiceMissing", "NoInternet", "ServerUnreachable",
 	"LinkExpired", "LinkBroken", "NeedsBrowserLogin", "OtherVPN", "OtherBox", "NeedsLink", "NeedsAdmin",
-	"LinkForeign"}
+	"LinkUnsigned"}
 
 func (k Kind) String() string {
 	if k < 0 || int(k) >= len(kindNames) {

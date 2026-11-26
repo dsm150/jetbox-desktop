@@ -173,6 +173,52 @@ func retryRename(rename func(from, to string) error, from, to string, retries in
 	return err
 }
 
+// Forgotten — профиль службы, чей пир точно снят с учёта при выходе (forgotten.json рядом с
+// box.json): Logout прошёл (или служба ответила «пира уже нет»), или устройство отозвал Кабинет.
+// Служба после перезапуска стоит в Idle (в профиле остались ключи удалённого пира), а не в
+// NeedsLogin; по этой записи Connect знает, что регистрации там нет, и входит в тот же профиль
+// без вопроса «другой JetBox».
+type Forgotten struct {
+	ID   string    `json:"id"`
+	User string    `json:"user,omitempty"`
+	At   time.Time `json:"at"`
+}
+
+func (s *Store) forgottenPath() string { return filepath.Join(filepath.Dir(s.path), "forgotten.json") }
+
+// LoadForgotten — запись о снятом пире; ok=false — её нет (или испорчена).
+func (s *Store) LoadForgotten() (Forgotten, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	raw, err := os.ReadFile(s.forgottenPath())
+	if err != nil {
+		return Forgotten{}, false
+	}
+	var r Forgotten
+	if json.Unmarshal(raw, &r) != nil || r.ID == "" {
+		return Forgotten{}, false
+	}
+	return r, true
+}
+
+// SaveForgotten пишет запись о снятом пире атомарно.
+func (s *Store) SaveForgotten(r Forgotten) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return writeJSON(s.forgottenPath(), r)
+}
+
+// ClearForgotten удаляет запись о снятом пире.
+func (s *Store) ClearForgotten() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	err := os.Remove(s.forgottenPath())
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	return err
+}
+
 // Clear забывает коробку.
 func (s *Store) Clear() error {
 	s.mu.Lock()

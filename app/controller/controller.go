@@ -2,6 +2,7 @@ package controller
 
 import (
 	"context"
+	"crypto/ed25519"
 	"errors"
 	"net/url"
 	"regexp"
@@ -12,6 +13,7 @@ import (
 	"google.golang.org/grpc/codes"
 	grpcstatus "google.golang.org/grpc/status"
 
+	"github.com/dsm150/jetbox-desktop/core/apptoken"
 	"github.com/dsm150/jetbox-desktop/core/exitpick"
 	"github.com/dsm150/jetbox-desktop/core/flow"
 	"github.com/dsm150/jetbox-desktop/core/jetboxlink"
@@ -27,6 +29,9 @@ type Engine interface {
 	Disconnect(ctx context.Context) error
 	Reconnect(ctx context.Context) error
 	Forget(ctx context.Context) error
+	// ForgetRevoked — Forget, когда Кабинет уже снял устройство (отзыв или удаление аккаунта
+	// ответили 200/401): flow запомнит, что пир профиля снят, даже если Logout не прошёл.
+	ForgetRevoked(ctx context.Context) error
 	SetAutoConnect(ctx context.Context, on bool) error
 	SyncAutoConnect(ctx context.Context) error
 	Box() (flow.Box, bool, error)
@@ -48,6 +53,16 @@ type Options struct {
 	OtherVPN func(ctx context.Context) (detail string, found bool)
 	// Now — часы для «в сети с»; nil — time.Now.
 	Now func() time.Time
+	// LinkKeys — открытые ключи подписи ссылок JetBox safety; nil — боевые
+	// (jetboxlink.PublicKeys). Тестам — тестовый ключ векторов (core/jetboxlink/linktest).
+	LinkKeys []ed25519.PublicKey
+	// Cabinet — API приложения в Кабинете (вход по почте, «Выйти», «Удалить аккаунт»);
+	// nil — входа по почте нет, «Выйти» только на этом компьютере.
+	Cabinet Cabinet
+	// Tokens — хранилище app_token (core/apptoken); nil — в памяти.
+	Tokens apptoken.Store
+	// Logf — журнал действий с Кабинетом (без почты, кода и токена); nil — молча.
+	Logf func(format string, args ...any)
 }
 
 const probeEvery = 10 * time.Second
@@ -66,25 +81,33 @@ const reconcileEvery = 10 * time.Second
 // в одной критической секции. Ссылка, пришедшая во время Busy, откладывается и
 // обрабатывается, когда действие закончится.
 type Controller struct {
-	mu        sync.Mutex
-	st        State
-	seq       uint64
-	eng       Engine
-	status    Statuser
-	probe     ProbeFunc
-	otherVPN  func(ctx context.Context) (string, bool)
-	now       func() time.Time
-	pending   *jetboxlink.Payload
-	opts      flow.Options
-	nextLink  string // ссылка, пришедшая во время Busy (последняя побеждает)
-	lastProbe time.Time
-	probeIP   string    // к какому пиру мерили «до дома» в прошлый раз
-	exitWait  time.Time // с какого момента ждём пир выхода или карту; ноль — не ждём
-	exitWas   string    // последний выбранный выход: смена — ждём заново
-	lastSync  time.Time // последняя сверка выбора выхода с коробкой
-	since     time.Time // «в сети с» по нашим часам; ноль — не в сети
-	observed  bool      // служба уже ответила хотя бы раз
-	failsRow  int       // опросов подряд, на которые служба не ответила
+	mu       sync.Mutex
+	st       State
+	seq      uint64
+	eng      Engine
+	status   Statuser
+	probe    ProbeFunc
+	otherVPN func(ctx context.Context) (string, bool)
+	now      func() time.Time
+	pending  *jetboxlink.Payload
+	// pendingToken — app_token входа по почте для ожидающей ссылки (из ответа verify);
+	// у ссылки из ОС — пусто. Секрет: только в памяти до конца подключения.
+	pendingToken string
+	linkKeys     []ed25519.PublicKey
+	cabinet      Cabinet
+	tokens       apptoken.Store
+	logf         func(format string, args ...any)
+	loginGen     uint64 // растёт при входе на экран почты и уходе с него: устаревший ответ Кабинета отбрасывается
+	opts         flow.Options
+	nextLink     string // ссылка, пришедшая во время Busy (последняя побеждает)
+	lastProbe    time.Time
+	probeIP      string    // к какому пиру мерили «до дома» в прошлый раз
+	exitWait     time.Time // с какого момента ждём пир выхода или карту; ноль — не ждём
+	exitWas      string    // последний выбранный выход: смена — ждём заново
+	lastSync     time.Time // последняя сверка выбора выхода с коробкой
+	since        time.Time // «в сети с» по нашим часам; ноль — не в сети
+	observed     bool      // служба уже ответила хотя бы раз
+	failsRow     int       // опросов подряд, на которые служба не ответила
 
 	notifyMu sync.Mutex // доставка onChange строго по возрастанию Seq
 	sent     uint64
@@ -102,9 +125,17 @@ func New(eng Engine, status Statuser, probe ProbeFunc, onChange func(State), lan
 	if o.Now == nil {
 		o.Now = time.Now
 	}
+	if o.Tokens == nil {
+		o.Tokens = &apptoken.Memory{}
+	}
+	if o.Logf == nil {
+		o.Logf = func(string, ...any) {}
+	}
 	return &Controller{
-		eng: eng, status: status, probe: probe, onChange: onChange, otherVPN: o.OtherVPN, now: o.Now,
-		st: State{Lang: lang, Version: version, Screen: ScreenNoBox, Panel: Panel{HomeMs: -1}},
+		eng: eng, status: status, probe: probe, onChange: onChange, otherVPN: o.OtherVPN, now: o.Now, linkKeys: o.LinkKeys,
+		cabinet: o.Cabinet, tokens: o.Tokens, logf: o.Logf,
+		st: State{Lang: lang, Version: version, Screen: ScreenNoBox, Panel: Panel{HomeMs: -1},
+			LoginAvailable: o.Cabinet != nil},
 	}
 }
 
@@ -178,7 +209,7 @@ func (c *Controller) drainLink(ctx context.Context) {
 }
 
 func clearError(s *State) {
-	s.ErrorKind, s.ErrorOp, s.ErrorDetail, s.CanRetry, s.OtherVPN = "", "", "", false, ""
+	s.ErrorKind, s.ErrorOp, s.ErrorDetail, s.CanRetry, s.OtherVPN, s.Support = "", "", "", false, "", ""
 }
 
 func setBox(s *State, b flow.Box, has bool) {
@@ -222,9 +253,11 @@ func scrub(text string, links ...*jetboxlink.Payload) string {
 // Init — первый показ: домой или «не подключён», затем состояние службы.
 func (c *Controller) Init(ctx context.Context) {
 	box, has, _ := c.eng.Box()
+	token := c.hasToken()
 	c.update(func(s *State) {
 		s.Screen = restOf(has)
 		setBox(s, box, has)
+		s.HasAppToken = token
 	})
 	c.Refresh(ctx)
 }
@@ -232,10 +265,17 @@ func (c *Controller) Init(ctx context.Context) {
 // OnLink — пришла ссылка (холодный старт или второй экземпляр). Во время
 // подключения/переключения ссылка откладывается до конца действия.
 func (c *Controller) OnLink(ctx context.Context, raw string) {
-	p, out := jetboxlink.Parse(raw)
+	p, out := jetboxlink.ParseWith(raw, jetboxlink.ParseOptions{Keys: c.linkKeys})
 	if out == jetboxlink.NotOurs {
 		return
 	}
+	c.handleLink(ctx, raw, p, out, "")
+}
+
+// handleLink — разобранная ссылка: из ОС (token пусто) или из ответа verify входа по почте
+// (token — app_token этого устройства). Дальше путь один: вопрос о замене, «Ваш JetBox»,
+// Connect.
+func (c *Controller) handleLink(ctx context.Context, raw string, p jetboxlink.Payload, out jetboxlink.Outcome, token string) {
 	box, has, _ := c.eng.Box()
 	connectNow := false
 	c.mutate(func(s *State) bool {
@@ -247,19 +287,21 @@ func (c *Controller) OnLink(ctx context.Context, raw string) {
 			return false
 		}
 		c.nextLink = ""
-		if out == jetboxlink.Broken || out == jetboxlink.Foreign {
-			// Испорченная ссылка или ссылка не на сервер JetBox (m вне маски) — свой экран
-			// до вопроса о замене; в службу не идём.
+		c.loginGen++ // ссылка уводит с экрана входа по почте: его ответы больше не нужны
+		s.Login = LoginState{}
+		if out == jetboxlink.Broken || out == jetboxlink.Unsigned {
+			// Испорченная ссылка или ссылка не от JetBox (нет верной подписи JetBox safety) —
+			// свой экран до вопроса о замене; в службу не идём.
 			kind := flow.KindLinkBroken
-			if out == jetboxlink.Foreign {
-				kind = flow.KindLinkForeign
+			if out == jetboxlink.Unsigned {
+				kind = flow.KindLinkUnsigned
 			}
-			c.pending, c.opts = nil, flow.Options{}
+			c.pending, c.pendingToken, c.opts = nil, "", flow.Options{}
 			clearError(s)
 			s.Screen, s.ErrorKind, s.ErrorOp = ScreenError, kind.String(), OpConnect
 			return true
 		}
-		c.pending, c.opts = &p, flow.Options{}
+		c.pending, c.pendingToken, c.opts = &p, token, flow.Options{}
 		switch {
 		case has && (flow.SameConnection(box, p) || flow.SameBox(box, p)):
 			// Своя ссылка или новая ссылка той же коробки (§2.11) — без вопроса.
@@ -287,25 +329,28 @@ var stageNames = map[flow.Stage]string{
 // Connect — «Подключить» (или повтор) по ожидающей ссылке.
 func (c *Controller) Connect(ctx context.Context) {
 	var (
-		link jetboxlink.Payload
-		opts flow.Options
+		link  jetboxlink.Payload
+		opts  flow.Options
+		token string
 	)
 	if !c.mutate(func(s *State) bool {
 		if c.pending == nil || s.Busy {
 			return false
 		}
-		link, opts = *c.pending, c.opts
+		link, opts, token = *c.pending, c.opts, c.pendingToken
 		clearError(s)
 		s.Screen, s.Stage, s.Busy = ScreenProgress, "", true
 		return true
 	}) {
 		return
 	}
+	before, hadBefore, _ := c.eng.Box()
 	res, err := c.eng.Connect(ctx, link, opts, func(st flow.Stage) {
 		if name, ok := stageNames[st]; ok {
 			c.update(func(s *State) { s.Stage = name })
 		}
 	})
+	c.settleToken(before, hadBefore, link, token)
 	if err != nil {
 		c.fail(err, OpConnect, &link)
 		c.drainLink(ctx)
@@ -314,7 +359,7 @@ func (c *Controller) Connect(ctx context.Context) {
 
 	box, has, _ := c.eng.Box()
 	c.update(func(s *State) {
-		c.pending, c.opts = nil, flow.Options{}
+		c.pending, c.pendingToken, c.opts = nil, "", flow.Options{}
 		clearError(s)
 		s.Busy, s.Stage, s.LinkBoxName, s.Host, s.KeyMask = false, "", "", "", ""
 		setBox(s, box, has)
@@ -333,7 +378,7 @@ func (c *Controller) Connect(ctx context.Context) {
 
 func retryable(k flow.Kind) bool {
 	return k != flow.KindLinkExpired && k != flow.KindLinkBroken && k != flow.KindNeedsBrowserLogin &&
-		k != flow.KindLinkForeign && k != flow.KindNeedsAdmin
+		k != flow.KindLinkUnsigned && k != flow.KindNeedsAdmin
 }
 
 // fail показывает отказ действия op и снимает Busy. link — ссылка, по которой
@@ -356,7 +401,7 @@ func (c *Controller) fail(err error, op string, link *jetboxlink.Payload) {
 		s.Busy, s.Stage = false, ""
 		clearError(s)
 		if op == OpConnect && !retryable(kind) {
-			c.pending, c.opts = nil, flow.Options{} // ссылка негодна — повторять нечего
+			c.pending, c.pendingToken, c.opts = nil, "", flow.Options{} // ссылка негодна — повторять нечего
 		}
 		switch kind {
 		case flow.KindOtherBox:
@@ -396,7 +441,7 @@ func (c *Controller) CancelSwitch() {
 		if s.Busy {
 			return false
 		}
-		c.pending, c.opts = nil, flow.Options{}
+		c.pending, c.pendingToken, c.opts = nil, "", flow.Options{}
 		s.Screen, s.LinkBoxName = restOf(has), ""
 		setBox(s, box, has)
 		return true
@@ -615,28 +660,51 @@ func (c *Controller) disconnect(ctx context.Context) {
 	c.drainLink(ctx)
 }
 
-// Forget — «Отвязать компьютер». core/flow забывает коробку даже при ошибке
-// (нет сети) — тогда показываем ошибку, но коробки уже нет.
+// Forget — «Выйти только на этом компьютере» (прежнее «Отвязать компьютер»): без отзыва в
+// Кабинете. core/flow забывает коробку даже при ошибке (нет сети) — тогда показываем ошибку,
+// но коробки уже нет. Токен приложения стирается.
 func (c *Controller) Forget(ctx context.Context) {
 	if !c.begin(nil) {
 		return
 	}
-	err := c.eng.Forget(ctx)
+	c.forget(ctx, ScreenNoBox, false)
+	c.drainLink(ctx)
+}
+
+// forget — снять с учёта и забыть коробку и токен; Busy уже занят. done — экран после
+// удачного выхода (nobox или «Аккаунт удалён»). quiet — Кабинет уже отозвал устройство:
+// отказ Logout (пира на сервере уже нет) не показывать, если коробка забыта.
+func (c *Controller) forget(ctx context.Context, done Screen, quiet bool) {
+	forget := c.eng.Forget
+	if quiet {
+		forget = c.eng.ForgetRevoked
+	}
+	err := forget(ctx)
+	if terr := c.tokens.Clear(); terr != nil {
+		c.logf("app token: не стёрт: %v", terr)
+	}
 	box, has, _ := c.eng.Box()
+	if err != nil && quiet && !has {
+		c.logf("выход: снятие с учёта в службе: %v (устройство уже отозвано Кабинетом)", err)
+		err = nil
+	}
 	c.update(func(s *State) {
 		s.Busy = false
 		clearError(s)
 		setBox(s, box, has)
+		s.HasAppToken = false
 		if !has {
 			c.since = time.Time{}
 			s.Panel = Panel{ServiceUp: s.Panel.ServiceUp, HomeMs: -1}
 		}
 		s.Screen = restOf(has)
+		if !has && done != ScreenNoBox {
+			s.Screen = done
+		}
 	})
 	if err != nil {
 		c.fail(err, OpForget, nil)
 	}
-	c.drainLink(ctx)
 }
 
 // SetAutoConnect — галочка «Подключаться автоматически». Busy не занимает: core/flow
@@ -696,6 +764,7 @@ func (c *Controller) Dismiss() {
 			return false
 		}
 		clearError(s)
+		s.Login = LoginState{}
 		if c.pending != nil {
 			fillReady(s, *c.pending)
 			return true

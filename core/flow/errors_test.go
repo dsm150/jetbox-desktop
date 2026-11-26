@@ -104,8 +104,8 @@ func TestClassifyLoginNeedsAdminFirst(t *testing.T) {
 	if !NeedsPrivilege(privilegeErr(t, "x")) || NeedsPrivilege(nil) || NeedsPrivilege(errors.New("x")) {
 		t.Error("NeedsPrivilege")
 	}
-	if KindNeedsAdmin.String() != "NeedsAdmin" || KindLinkForeign.String() != "LinkForeign" {
-		t.Error(KindNeedsAdmin.String(), KindLinkForeign.String())
+	if KindNeedsAdmin.String() != "NeedsAdmin" || KindLinkUnsigned.String() != "LinkUnsigned" {
+		t.Error(KindNeedsAdmin.String(), KindLinkUnsigned.String())
 	}
 }
 

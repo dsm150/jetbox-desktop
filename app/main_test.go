@@ -16,6 +16,11 @@ func TestLinkFromArgs(t *testing.T) {
 		{[]string{"  JetBox://connect?d=abc "}, "JetBox://connect?d=abc"},
 		{[]string{"--autostart", "jetbox:connect"}, "jetbox:connect"},
 		{[]string{"https://jet-net.net"}, ""},
+		// Подписанная ссылка принимается с любым хостом (решение владельца 26.11): адрес с фрагментом.
+		{[]string{"https://other.example/x#k=a&s=b"}, "https://other.example/x#k=a&s=b"},
+		{[]string{"HTTP://h#k=a"}, "HTTP://h#k=a"},
+		{[]string{"https://other.example/x#"}, ""},
+		{[]string{"C:\\path\\file#k"}, ""},
 	}
 	for _, c := range cases {
 		if got := linkFromArgs(c.args); got != c.want {
@@ -38,16 +43,25 @@ func TestRedactLinks(t *testing.T) {
 	cases := []struct{ in, want string }{
 		{"no links here", "no links here"},
 		{`args=["jetbox://connect#k=` + key + `" "--autostart"]`,
-			`args=["<link ok key=••••••••…3301 len=55>" "--autostart"]`},
+			`args=["<link ok key=••••••••…3301 signed=false len=55>" "--autostart"]`},
 		{"JetBox:connect#k=" + key + " tail",
-			"<link ok key=••••••••…3301 len=53> tail"},
+			"<link ok key=••••••••…3301 signed=false len=53> tail"},
 		{"https://box.jet-net.net/connect#k=" + key,
-			"<link ok key=••••••••…3301 len=70>"},
+			"<link ok key=••••••••…3301 signed=false len=70>"},
 		{"jetbox://connect#k=short", "<link broken len=24>"},
-		{"jetbox://connect#k=" + key + "&m=https://evil.example",
-			"<link foreign-management len=78>"},
+		{"jetbox://connect#k=" + key + "&m=ftp://evil.example",
+			"<link broken len=76>"},
+		// Подписанная ссылка может прийти с любого хоста: любая схема://…#…k= — в маску.
+		{"open https://other.example/x/connect?a=1#m=x&K=" + key + "&s=abc done",
+			"open <link broken len=84> done"},
+		{`url="http://evil.example/#k=` + key + `"`,
+			`url="<link ok key=••••••••…3301 signed=false len=59>"`},
+		{"custom+x://h/p#e=1&k=" + key,
+			"<link not-ours len=57>"},
+		{"https://example.com/page#section and https://box.jet-net.net/api/x",
+			"https://example.com/page#section and https://box.jet-net.net/api/x"},
 		{"a jetbox:x b jetbox://connect#k=" + key + "\n",
-			"a <link not-ours len=8> b <link ok key=••••••••…3301 len=55>\n"},
+			"a <link not-ours len=8> b <link ok key=••••••••…3301 signed=false len=55>\n"},
 	}
 	for _, c := range cases {
 		got := redactLinks(c.in)

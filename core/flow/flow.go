@@ -258,6 +258,9 @@ func (f *Flow) Connect(ctx context.Context, link jetboxlink.Payload, opts Option
 		return Result{}, err
 	}
 	cur := rec.cur
+	// JetBox safety: фрагмент подписанной ссылки — службе с SetConfig management и Login
+	// (daemonclient, метаданные jetbox-link, патч 0009). Без подписи — ничего.
+	ctx = daemonclient.WithLink(ctx, link.Fragment)
 	st, err := f.d.Status(ctx)
 	if err != nil {
 		return Result{}, &Error{Kind: KindServiceMissing, Detail: "служба не отвечает", Err: err}
@@ -278,6 +281,13 @@ func (f *Flow) Connect(ctx context.Context, link jetboxlink.Payload, opts Option
 	}
 	daemonStatus := st.GetStatus()
 	registered := !needsLogin(daemonStatus)
+	if fg, ok := f.store.LoadForgotten(); ok && !has && registered && fg.ID == cur.ID {
+		// Пир этого профиля снят при выходе (Logout прошёл или Кабинет отозвал устройство), а
+		// служба после перезапуска стоит в Idle с ключами удалённого пира: регистрации нет —
+		// обычный первый вход в тот же профиль, без вопроса «другой JetBox».
+		f.logf("подключение: пир профиля %s снят при выходе — первый вход в тот же профиль", cur.ID)
+		registered = false
+	}
 	wasOn := daemonStatus == "Connected" || daemonStatus == "Connecting"
 	same := has && SameConnection(stored, link)
 	sameBox := has && SameBox(stored, link)
@@ -749,6 +759,10 @@ func (f *Flow) finish(ctx context.Context, link jetboxlink.Payload, stored Box, 
 		}
 		return Result{}, &Error{Kind: KindUnknown, Detail: "не сохранить коробку", Err: err}
 	}
+	// Новая коробка записана (в том же или новом профиле) — запись о снятом пире больше не нужна.
+	if err := f.store.ClearForgotten(); err != nil {
+		f.logf("подключение: запись о снятом пире: %v", err)
+	}
 	if rep != nil {
 		if err := f.store.ClearReplace(); err != nil {
 			f.logf("замена: запись о замене: %v", err)
@@ -1131,14 +1145,35 @@ func noSSO(err error) bool {
 // ВСЕГДА, даже если Logout не прошёл (нет сети и т. п.): вызывающий считает её
 // забытой, а ошибка (ServerUnreachable/NoInternet) лишь сообщает, что запись
 // пира на сервере могла остаться.
-func (f *Flow) Forget(ctx context.Context) error {
+func (f *Flow) Forget(ctx context.Context) error { return f.forget(ctx, false) }
+
+// ForgetRevoked — Forget, когда Кабинет уже снял устройство (device/revoke или account/delete
+// ответили 200/401): пир удалён, даже если Logout службы не прошёл.
+func (f *Flow) ForgetRevoked(ctx context.Context) error { return f.forget(ctx, true) }
+
+// forget — Forget. Пир точно снят (Logout прошёл — служба и на «пира уже нет» отвечает
+// успехом — или revoked) — запоминаем активный профиль (forgotten.json): следующий Connect
+// войдёт в него как в незарегистрированный. Logout не прошёл, а Кабинет не отзывал — старый
+// пир жив: записи нет, следующий Connect — новая личность и вопрос (баг 13.11.2026).
+func (f *Flow) forget(ctx context.Context, revoked bool) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	id, user, profErr := f.d.ActiveProfile(ctx)
 	_ = f.d.Down(ctx)
 	// До Logout: не пройдёт он (нет сети) — служба после перезагрузки не подключится
 	// к забытой коробке.
 	f.syncAutoConnect(ctx, false)
 	logoutErr := f.d.Logout(ctx)
+	switch {
+	case profErr == nil && id != "" && (logoutErr == nil || revoked):
+		if err := f.store.SaveForgotten(Forgotten{ID: id, User: user, At: time.Now()}); err != nil {
+			f.logf("выход: запись о снятом пире: %v", err)
+		}
+	default:
+		if err := f.store.ClearForgotten(); err != nil {
+			f.logf("выход: запись о снятом пире: %v", err)
+		}
+	}
 	if err := f.store.Clear(); err != nil {
 		return &Error{Kind: KindUnknown, Detail: "не забыть коробку", Err: err}
 	}

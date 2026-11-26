@@ -4,7 +4,9 @@ import type { State } from "./types";
 export type Cmd =
   | "hello" | "connect" | "confirmSwitch" | "cancelSwitch" | "ignoreOtherVpn" | "recheck"
   | "chooseExit" | "noExit" | "changeExit" | "skipExit" | "toggle" | "forget" | "uninstall" | "dismiss" | "openPrivacy" | "openSite"
-  | "setAutostart" | "setAutoConnect";
+  | "setAutostart" | "setAutoConnect"
+  | "loginStart" | "loginCancel" | "loginEmail" | "loginCode" | "loginResend" | "loginChangeEmail"
+  | "signOut" | "deleteAccount" | "openAccountDelete" | "openSupport";
 
 export function send(cmd: Cmd, arg = ""): void {
   void Events.Emit("jetbox:cmd", { cmd, arg });

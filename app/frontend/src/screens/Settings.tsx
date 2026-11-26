@@ -6,11 +6,12 @@ import { exitText } from "./exitText";
 import { Page, Row, Section, SwitchRow } from "./Page";
 
 // «Настройки» — как JetBoxSettingsScreen мобильных: JetBox (имя, выход), Приложение (автозапуск,
-// автоподключение, версия, «О программе»). Сверх мобильных — «Отвязать компьютер» и «Удалить JetBox…» (штатное удаление ОС):
-// на телефоне это удаление приложения.
+// автоподключение, версия, «О программе»), «Выйти» и «Удалить аккаунт» — как Android 1.0.6 («Выйти» заменил
+// прежнее «Отвязать компьютер»: с токеном входа по почте он ещё и отзывает компьютер в Кабинете). Сверх
+// мобильных — «Удалить JetBox…» (штатное удаление ОС): на телефоне это удаление приложения.
 export function Settings({ s, onClose, onAbout }: { s: State; onClose: () => void; onAbout: () => void }) {
-  // Что подтверждаем: отвязку компьютера или удаление приложения.
-  const [confirm, setConfirm] = useState<"forget" | "uninstall" | null>(null);
+  // Что подтверждаем: выход, удаление аккаунта или удаление приложения.
+  const [confirm, setConfirm] = useState<"signOut" | "deleteAccount" | "uninstall" | null>(null);
   // Удаление идёт (на macOS до ~20 с: пароль, снятие с учёта) — строка «Удаляем…»;
   // отказ в окне пароля/UAC снимает Busy, и строка возвращается.
   const [uninstalling, setUninstalling] = useState(false);
@@ -21,6 +22,13 @@ export function Settings({ s, onClose, onAbout }: { s: State; onClose: () => voi
   // Автозапуск выключен, автоподключение включено — служба поднимет защиту при входе, а значка
   // JetBox не будет: предупреждаем. На macOS автозапуск ведёт .pkg — там не о чем.
   const hidden = s.autostart.supported && !s.autostart.enabled && !!s.boxName && s.autoConnect;
+  const texts = {
+    signOut: ["signout.confirm", "signout.yes"],
+    deleteAccount: ["delete.confirm", "delete.yes"],
+    uninstall: ["uninstall.confirm", "uninstall.yes"],
+  } as const;
+  // «Удалить аккаунт»: вошли по почте — в приложении (с подтверждением), иначе — веб-страница Кабинета.
+  const deleteAccount = () => (s.hasAppToken ? setConfirm("deleteAccount") : send("openAccountDelete"));
   return (
     <Page title={t(s.lang, "settings.title")} close={{ label: t(s.lang, "common.close"), onClick: onClose }}>
       <Section header={t(s.lang, "settings.sectionBox")}>
@@ -39,18 +47,18 @@ export function Settings({ s, onClose, onAbout }: { s: State; onClose: () => voi
           <p className="row-note">{t(s.lang, "settings.noBox")}</p>
         )}
       </Section>
-      <Section footer={confirm ? t(s.lang, confirm === "forget" ? "about.forgetConfirm" : "uninstall.confirm") : undefined}>
+      <Section footer={confirm ? t(s.lang, texts[confirm][0]) : undefined}>
         {confirm ? (
           <>
             <Row
-              label={t(s.lang, confirm === "forget" ? "about.forgetYes" : "uninstall.yes")}
+              label={t(s.lang, texts[confirm][1])}
               tone="danger"
               disabled={s.busy}
               onClick={() => {
                 send(confirm);
                 setConfirm(null);
-                if (confirm === "forget") onClose();
-                else setUninstalling(true);
+                if (confirm === "signOut") onClose();
+                else if (confirm === "uninstall") setUninstalling(true);
               }}
             />
             <hr />
@@ -60,7 +68,13 @@ export function Settings({ s, onClose, onAbout }: { s: State; onClose: () => voi
           <>
             {s.boxName && (
               <>
-                <Row label={t(s.lang, "about.forget")} tone="danger" disabled={s.busy} onClick={() => setConfirm("forget")} />
+                <Row label={t(s.lang, "signout.row")} tone="danger" disabled={s.busy} onClick={() => setConfirm("signOut")} />
+                <hr />
+              </>
+            )}
+            {(s.boxName || s.hasAppToken) && (
+              <>
+                <Row label={t(s.lang, "delete.row")} tone="danger" disabled={s.busy} onClick={deleteAccount} />
                 <hr />
               </>
             )}

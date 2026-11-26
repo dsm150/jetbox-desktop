@@ -143,8 +143,8 @@ func main() {
 			os.Exit(2)
 		}
 		link, out := jetboxlink.Parse(strings.TrimSpace(string(raw)))
-		if out == jetboxlink.Foreign {
-			say("Ссылка ведёт не на сервер JetBox. Запросите ссылку подключения в личном кабинете")
+		if out == jetboxlink.Unsigned {
+			say("Эта ссылка не от JetBox: нет верной подписи. Возьмите ссылку в личном кабинете JetBox")
 			os.Exit(2)
 		}
 		if out != jetboxlink.OK {

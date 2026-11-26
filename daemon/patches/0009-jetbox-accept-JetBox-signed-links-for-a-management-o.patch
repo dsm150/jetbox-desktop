@@ -1,0 +1,903 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: JetBox build <build@jetbox.invalid>
+Date: Thu, 26 Nov 2026 17:09:17 +0300
+Subject: [PATCH] jetbox: accept JetBox-signed links for a management outside
+ the mask
+
+An unprivileged caller may now point a profile at a management server
+outside *<AllowedManagementSuffix> when the SetConfig or Login request
+carries the gRPC metadata "jetbox-link": the connection link fragment as
+issued, signed with a "JetBox safety" Ed25519 key (LinkSigningKeys, a
+build-time value in jetboxbrand). The signed m must equal the requested
+management URL after normalisation (https, lower-case host, one trailing
+dot, port defaulting to 443); for Login the signed k must also equal the
+setup key, ignoring case. A repeated parameter invalidates the link.
+
+Privileged callers and addresses inside the mask are unchanged. With no
+keys configured the mask stays strict. The link carries the setup key, so
+it is never logged and is stripped from the metadata the daemon forwards
+to the management server.
+---
+ client/jetboxbrand/brand.go                   |   5 +
+ client/jetboxbrand/brand_test.go              |   2 +
+ client/server/jetbox_link_sign.go             | 217 ++++++++++
+ client/server/jetbox_link_sign_test.go        | 384 ++++++++++++++++++
+ client/server/jetbox_mgmt_mask.go             |  58 ++-
+ client/server/server.go                       |   6 +-
+ client/server/ssh_gate.go                     |   6 +
+ .../jetbox-link-signature-vectors.json        |  54 +++
+ 8 files changed, 715 insertions(+), 17 deletions(-)
+ create mode 100644 client/server/jetbox_link_sign.go
+ create mode 100644 client/server/jetbox_link_sign_test.go
+ create mode 100644 client/server/testdata/jetbox-link-signature-vectors.json
+
+diff --git a/client/jetboxbrand/brand.go b/client/jetboxbrand/brand.go
+index a5e90ae..17fb0d7 100644
+--- a/client/jetboxbrand/brand.go
++++ b/client/jetboxbrand/brand.go
+@@ -62,6 +62,11 @@ var (
+ 	// требует прав администратора (патч «management mask»). Суффикс — с ведущей точкой
+ 	// («.jet-net.net»): поддомены — да, сам домен — нет. Пусто — без ограничения, как апстрим.
+ 	AllowedManagementSuffix = ""
++	// LinkSigningKeys — открытые ключи «JetBox safety» (Ed25519, base64 сырых 32 байт, через
++	// запятую: основной и резервный). Ссылка, подписанная одним из них, снимает маску
++	// AllowedManagementSuffix для обычного пользователя, если её m (и k для Login) совпадает с
++	// запросом (патч «signed link»). Пусто — подпись не принимается, маска строгая.
++	LinkSigningKeys = ""
+ 
+ 	// DarwinLaunchdStdoutLog и DarwinLaunchdStderrLog — логи stdout/stderr службы под launchd,
+ 	// которые собирает отладочный пакет.
+diff --git a/client/jetboxbrand/brand_test.go b/client/jetboxbrand/brand_test.go
+index aaa2520..6a6635a 100644
+--- a/client/jetboxbrand/brand_test.go
++++ b/client/jetboxbrand/brand_test.go
+@@ -27,6 +27,7 @@ func current() map[string]string {
+ 		"SSHClientConfigFile":    SSHClientConfigFile,
+ 
+ 		"AllowedManagementSuffix": AllowedManagementSuffix,
++		"LinkSigningKeys":         LinkSigningKeys,
+ 
+ 		"DarwinLaunchdStdoutLog": DarwinLaunchdStdoutLog,
+ 		"DarwinLaunchdStderrLog": DarwinLaunchdStderrLog,
+@@ -65,6 +66,7 @@ func TestDefaultsAreUpstream(t *testing.T) {
+ 		"SSHClientConfigFile":    "99-netbird.conf",
+ 
+ 		"AllowedManagementSuffix": "",
++		"LinkSigningKeys":         "",
+ 
+ 		"DarwinLaunchdStdoutLog": "/var/log/netbird.out.log",
+ 		"DarwinLaunchdStderrLog": "/var/log/netbird.err.log",
+diff --git a/client/server/jetbox_link_sign.go b/client/server/jetbox_link_sign.go
+new file mode 100644
+index 0000000..921729e
+--- /dev/null
++++ b/client/server/jetbox_link_sign.go
+@@ -0,0 +1,217 @@
++package server
++
++import (
++	"context"
++	"crypto/ed25519"
++	"encoding/base64"
++	"net/url"
++	"sort"
++	"strings"
++	"unicode/utf8"
++
++	log "github.com/sirupsen/logrus"
++	"google.golang.org/grpc/metadata"
++
++	"github.com/netbirdio/netbird/client/internal/ipcauth"
++	"github.com/netbirdio/netbird/client/jetboxbrand"
++)
++
++// JetBox safety (решение владельца 26.11.2026): ссылка подключения, подписанная ключом
++// «JetBox safety», принимается с любым сервером в m — и на компьютере. Проверяет подпись служба:
++// иначе обычный пользователь через канал службы (npipe / unix-сокет) записал бы любой management
++// в обход приложения. Приложение кладёт в gRPC-метаданные SetConfig и Login исходный фрагмент
++// ссылки (всё после «#», с s, percent-encoded, как пришёл); служба проверяет подпись и что m
++// (и k для Login) — ровно то, что запрос записывает.
++//
++// Формат — спека VPN_Box 2026-11-23-link-signature-design.md, эталон — Кабинет
++// (cabinet/app/linksign.py verify_link), векторы — testdata/jetbox-link-signature-vectors.json.
++//
++// 🔴 Фрагмент содержит setup key: ни целиком, ни частями в журнал не пишется — только причина отказа.
++
++// jetboxLinkMetadataKey — имя gRPC-метаданных с фрагментом ссылки.
++const jetboxLinkMetadataKey = "jetbox-link"
++
++const (
++	jetboxLinkSignPrefix = "JetBox safety v1\n"
++	// jetboxLinkMaxLen — фрагменты Кабинета — сотни байт; длиннее — не наш.
++	jetboxLinkMaxLen = 4096
++)
++
++// jetboxLinkSigningKeys — переменная ради тестов; в сборке — значение -X.
++var jetboxLinkSigningKeys = func() string { return jetboxbrand.LinkSigningKeys }
++
++// jetboxLinkPublicKeys — ключи из «base64,base64»; запись, которая не ключ Ed25519, пропускается.
++func jetboxLinkPublicKeys(raw string) []ed25519.PublicKey {
++	var keys []ed25519.PublicKey
++	for _, part := range strings.Split(raw, ",") {
++		b, err := base64.StdEncoding.DecodeString(strings.TrimSpace(part))
++		if err != nil || len(b) != ed25519.PublicKeySize {
++			continue
++		}
++		keys = append(keys, ed25519.PublicKey(b))
++	}
++	return keys
++}
++
++type jetboxLinkPair struct{ name, value string }
++
++// jetboxLinkPairs разбирает фрагмент ссылки (допускается и ссылка целиком — берётся часть после
++// «#») как Кабинет: пары «имя=значение» через «&», пара без «=» пропускается, значения
++// percent-decoded, «+» — плюс. Подпись — только «s» в нижнем регистре; «S» — обычный параметр и
++// входит в сообщение. Повтор имени — БЕЗ учёта регистра (k и K, s и S, два s) — недействительна:
++// так делают приложения (core/jetboxlink, Android); строже Кабинета, но он таких ссылок не выдаёт,
++// а неоднозначность «что подписано и что используется» не нужна. Возвращает параметры (по точному
++// имени), подписываемые пары (все, кроме s) и подпись как есть. Отказ — причина без данных ссылки.
++func jetboxLinkPairs(link string) (params map[string]string, signed []jetboxLinkPair, rawSig string, hasSig bool, reason string) {
++	if len(link) > jetboxLinkMaxLen {
++		return nil, nil, "", false, "the link is too long"
++	}
++	if _, frag, found := strings.Cut(link, "#"); found {
++		link = frag
++	}
++	params = map[string]string{}
++	seen := map[string]bool{}
++	for _, part := range strings.Split(link, "&") {
++		name, raw, found := strings.Cut(part, "=")
++		if !found {
++			continue
++		}
++		lname := strings.ToLower(name)
++		if seen[lname] {
++			return nil, nil, "", false, "the link repeats a parameter"
++		}
++		seen[lname] = true
++		value, err := url.PathUnescape(raw)
++		if err != nil || !utf8.ValidString(value) {
++			return nil, nil, "", false, "the link has malformed percent-encoding"
++		}
++		params[name] = value
++		if name == "s" {
++			rawSig, hasSig = value, true
++			continue
++		}
++		signed = append(signed, jetboxLinkPair{name, value})
++	}
++	return params, signed, rawSig, hasSig, ""
++}
++
++// jetboxParseLink — jetboxLinkPairs плюс подпись: без «s» — не подписана, «s» — base64url без «=».
++func jetboxParseLink(link string) (params map[string]string, signed []jetboxLinkPair, sig []byte, reason string) {
++	params, signed, rawSig, hasSig, reason := jetboxLinkPairs(link)
++	if reason != "" {
++		return nil, nil, nil, reason
++	}
++	if !hasSig {
++		return nil, nil, nil, "the link is not signed"
++	}
++	sig, err := base64.RawURLEncoding.DecodeString(strings.TrimRight(rawSig, "="))
++	if err != nil || len(sig) != ed25519.SignatureSize {
++		return nil, nil, nil, "the link signature is malformed"
++	}
++	return params, signed, sig, ""
++}
++
++// jetboxLinkMessage — подписываемые байты: "JetBox safety v1\n" + "имя=значение\n" для всех
++// параметров, кроме s, по возрастанию имени (сравнение байтов UTF-8).
++func jetboxLinkMessage(signed []jetboxLinkPair) []byte {
++	sorted := append([]jetboxLinkPair(nil), signed...)
++	sort.Slice(sorted, func(i, j int) bool { return sorted[i].name < sorted[j].name })
++	var msg strings.Builder
++	msg.WriteString(jetboxLinkSignPrefix)
++	for _, p := range sorted {
++		msg.WriteString(p.name + "=" + p.value + "\n")
++	}
++	return []byte(msg.String())
++}
++
++// jetboxVerifyLink — параметры ссылки, если её подпись сходится с одним из ключей; иначе причина.
++func jetboxVerifyLink(link string, keys []ed25519.PublicKey) (map[string]string, string) {
++	if len(keys) == 0 {
++		return nil, "link signing keys are not configured in this build"
++	}
++	params, signed, sig, reason := jetboxParseLink(link)
++	if reason != "" {
++		return nil, reason
++	}
++	msg := jetboxLinkMessage(signed)
++	for _, key := range keys {
++		if ed25519.Verify(key, msg, sig) {
++			return params, ""
++		}
++	}
++	return nil, "the link signature does not match a JetBox key"
++}
++
++// jetboxSignedLinkReason — пусто, если метаданные запроса несут подписанную ссылку ровно на
++// этот management (и, для Login, этот setup key); иначе — причина без данных ссылки.
++func jetboxSignedLinkReason(ctx context.Context, change privilegedConfigChange) string {
++	md, _ := metadata.FromIncomingContext(ctx)
++	links := md.Get(jetboxLinkMetadataKey)
++	switch {
++	case len(links) == 0:
++		return "the request carries no JetBox link"
++	case len(links) > 1:
++		return "the request carries several JetBox links"
++	}
++	params, reason := jetboxVerifyLink(links[0], jetboxLinkPublicKeys(jetboxLinkSigningKeys()))
++	if reason != "" {
++		return reason
++	}
++
++	want, ok := jetboxCanonicalManagement(change.managementURL)
++	if !ok {
++		return "the requested management URL is not a plain https address"
++	}
++	// Пробелы по краям m (после percent-decoding) срезаются, как в приложениях (core/jetboxlink,
++	// Android): «%20https://…» приложение принимает — служба тоже.
++	if got, ok := jetboxCanonicalManagement(strings.TrimSpace(params["m"])); !ok || got != want {
++		return "the signed link is for another management server"
++	}
++	if change.login {
++		k := strings.TrimSpace(params["k"])
++		if k == "" || !strings.EqualFold(k, strings.TrimSpace(change.setupKey)) {
++			return "the signed link carries another setup key"
++		}
++	}
++	return ""
++}
++
++// jetboxForeignManagementDecision — management вне маски: привилегированный вызывающий — пропуск
++// (как denyPrivileged); обычный — пропуск по подписанной ссылке; иначе PermissionDenied
++// (PRIVILEGE_REQUIRED) «… requires a JetBox-signed link or <права>». Подпись не зависит от того,
++// кто вызывает, поэтому принимается и на канале без учётных данных.
++func jetboxForeignManagementDecision(ctx context.Context, change privilegedConfigChange, action, command string) error {
++	id, identified := ipcauth.CallerIdentity(ctx)
++	if identified && ipcauth.IsPrivilegedCaller(id) {
++		log.Infof("allowing %s for privileged caller %s", action, id)
++		return nil
++	}
++	who := "an unidentified caller"
++	if identified {
++		who = "unprivileged caller " + id.String()
++	}
++
++	reason := jetboxSignedLinkReason(ctx, change)
++	if reason == "" {
++		log.Infof("allowing %s for %s: JetBox-signed link", action, who)
++		return nil
++	}
++	log.Warnf("denying %s for %s: %s", action, who, reason)
++
++	if !identified {
++		return privilegeError(unidentifiedSummary(action+" without a JetBox-signed link"), reinstallCommand())
++	}
++	actor, command := requiredActor(command)
++	return privilegeError(privilegeSummary(action, "a JetBox-signed link or "+actor), command)
++}
++
++// jetboxWithoutLinkMetadata — метаданные вызывающего без ссылки: служба передаёт их дальше в
++// исходящие вызовы (management), а фрагмент несёт setup key — наружу он не уходит.
++func jetboxWithoutLinkMetadata(md metadata.MD) metadata.MD {
++	if len(md.Get(jetboxLinkMetadataKey)) == 0 {
++		return md
++	}
++	out := md.Copy()
++	out.Delete(jetboxLinkMetadataKey)
++	return out
++}
+diff --git a/client/server/jetbox_link_sign_test.go b/client/server/jetbox_link_sign_test.go
+new file mode 100644
+index 0000000..1e7e129
+--- /dev/null
++++ b/client/server/jetbox_link_sign_test.go
+@@ -0,0 +1,384 @@
++package server
++
++import (
++	"bytes"
++	"context"
++	"crypto/ed25519"
++	"encoding/base64"
++	"encoding/json"
++	"fmt"
++	"os"
++	"path/filepath"
++	"strings"
++	"testing"
++	"time"
++
++	log "github.com/sirupsen/logrus"
++	"github.com/stretchr/testify/require"
++	"google.golang.org/grpc/codes"
++	"google.golang.org/grpc/metadata"
++	gstatus "google.golang.org/grpc/status"
++
++	"github.com/netbirdio/netbird/client/internal"
++	"github.com/netbirdio/netbird/client/internal/profilemanager"
++	"github.com/netbirdio/netbird/client/jetboxbrand"
++	"github.com/netbirdio/netbird/client/proto"
++)
++
++// Боевые открытые ключи «JetBox safety» (daemon/brand.env LinkSigningKeys, спека 2026-11-23).
++const jetboxProductionLinkKeys = "prLMY2riAVq0e1nuydlSO3FOFedlsNvxjKXsHUl8/Tg=,Lr8e8586oEZnBZqS678ipTemL050ha5OUIG6mqGyLu0="
++
++// Тестовый ключ векторов: закрытый — байты 0x00..0x1f (не боевой).
++func jetboxTestLinkKey() ed25519.PrivateKey {
++	seed := make([]byte, ed25519.SeedSize)
++	for i := range seed {
++		seed[i] = byte(i)
++	}
++	return ed25519.NewKeyFromSeed(seed)
++}
++
++func jetboxTestLinkPublic() string {
++	return base64.StdEncoding.EncodeToString(jetboxTestLinkKey().Public().(ed25519.PublicKey))
++}
++
++func withLinkSigningKeys(t *testing.T, keys string) {
++	t.Helper()
++	prev := jetboxLinkSigningKeys
++	jetboxLinkSigningKeys = func() string { return keys }
++	t.Cleanup(func() { jetboxLinkSigningKeys = prev })
++}
++
++// jetboxPctEncode — percent-encoding всего, кроме unreserved (как quote(…, safe="") Кабинета).
++func jetboxPctEncode(s string) string {
++	var b strings.Builder
++	for _, c := range []byte(s) {
++		if c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || strings.IndexByte("-._~", c) >= 0 {
++			b.WriteByte(c)
++			continue
++		}
++		fmt.Fprintf(&b, "%%%02X", c)
++	}
++	return b.String()
++}
++
++// signedFragment — фрагмент «k=…&m=…&…&s=…», подписанный key (порядок пар — как дан).
++func signedFragment(key ed25519.PrivateKey, pairs ...[2]string) string {
++	var signed []jetboxLinkPair
++	var parts []string
++	for _, p := range pairs {
++		signed = append(signed, jetboxLinkPair{p[0], p[1]})
++		parts = append(parts, p[0]+"="+jetboxPctEncode(p[1]))
++	}
++	sig := ed25519.Sign(key, jetboxLinkMessage(signed))
++	return strings.Join(append(parts, "s="+base64.RawURLEncoding.EncodeToString(sig)), "&")
++}
++
++func withLink(ctx context.Context, links ...string) context.Context {
++	md := metadata.MD{}
++	for _, l := range links {
++		md.Append(jetboxLinkMetadataKey, l)
++	}
++	return metadata.NewIncomingContext(ctx, md)
++}
++
++const (
++	jbForeignMgmt = "https://mgmt.other-server.example:33073"
++	jbLinkKey     = "4E2BD0D4-0000-4000-8000-000000000002"
++)
++
++func jbForeignLink() string {
++	return signedFragment(jetboxTestLinkKey(),
++		[2]string{"k", jbLinkKey}, [2]string{"m", jbForeignMgmt}, [2]string{"e", "sv-x-exit"}, [2]string{"n", "Lakeview Home"})
++}
++
++// Векторы — копия VPN_Box docs/superpowers/specs/2026-11-23-link-signature-vectors.json
++// (daemon/scripts/test.sh сверяет, если исходник рядом).
++func TestJetboxLinkSignatureVectors(t *testing.T) {
++	raw, err := os.ReadFile(filepath.Join("testdata", "jetbox-link-signature-vectors.json"))
++	require.NoError(t, err)
++	var v struct {
++		TestPublic string `json:"test_public_key_b64"`
++		Cases      []struct {
++			Name       string `json:"name"`
++			Link       string `json:"link"`
++			Valid      bool   `json:"valid"`
++			MessageB64 string `json:"message_b64"`
++		} `json:"cases"`
++	}
++	require.NoError(t, json.Unmarshal(raw, &v))
++	require.Equal(t, jetboxTestLinkPublic(), v.TestPublic, "тестовый ключ векторов — байты 0x00..0x1f")
++	require.GreaterOrEqual(t, len(v.Cases), 9, "файл векторов обрезан?")
++
++	testKeys := jetboxLinkPublicKeys(v.TestPublic)
++	prodKeys := jetboxLinkPublicKeys(jetboxProductionLinkKeys)
++	require.Len(t, prodKeys, 2)
++	for _, c := range v.Cases {
++		t.Run(c.Name, func(t *testing.T) {
++			_, reason := jetboxVerifyLink(c.Link, testKeys)
++			require.Equal(t, c.Valid, reason == "", "причина: %s", reason)
++			// Фрагмент без «https://…#» — то, что кладёт приложение, — тот же исход.
++			_, frag, _ := strings.Cut(c.Link, "#")
++			_, reason = jetboxVerifyLink(frag, testKeys)
++			require.Equal(t, c.Valid, reason == "")
++			// Тестовый ключ при боевых ключах — никогда.
++			_, reason = jetboxVerifyLink(c.Link, prodKeys)
++			require.NotEmpty(t, reason)
++			if c.MessageB64 != "" {
++				_, signed, _, reason := jetboxParseLink(c.Link)
++				require.Empty(t, reason)
++				want, err := base64.StdEncoding.DecodeString(c.MessageB64)
++				require.NoError(t, err)
++				require.Equal(t, string(want), string(jetboxLinkMessage(signed)))
++			}
++		})
++	}
++}
++
++func TestJetboxLinkParseEdges(t *testing.T) {
++	keys := jetboxLinkPublicKeys(jetboxTestLinkPublic())
++	good := jbForeignLink()
++	_, reason := jetboxVerifyLink(good, keys)
++	require.Empty(t, reason)
++
++	for name, link := range map[string]string{
++		"повтор k":             good + "&k=" + jbLinkKey,
++		"S при s":              "S=x&" + good,
++		"K при k":              "K=" + jbLinkKey + "&" + good,
++		"два s":                good + "&s=AAAA",
++		"без s":                "k=" + jbLinkKey + "&m=" + jetboxPctEncode(jbForeignMgmt),
++		"битый percent":        good + "&x=%zz",
++		"подпись не base64url": strings.Replace(good, "&s=", "&s=*", 1),
++		"слишком длинная":      good + "&x=" + strings.Repeat("a", jetboxLinkMaxLen),
++		"дописан параметр":     good + "&x=0",
++		"пусто":                "",
++	} {
++		_, reason := jetboxVerifyLink(link, keys)
++		require.NotEmpty(t, reason, name)
++	}
++	// Повтор имени — без учёта регистра, как в приложениях: k и K, s и S — недействительна, даже если
++	// подпись покрывает оба.
++	for name, extra := range map[string][2]string{"K при k": {"K", jbLinkKey}, "S при s": {"S", "x"}, "M при m": {"M", jbForeignMgmt}} {
++		both := signedFragment(jetboxTestLinkKey(), [2]string{"k", jbLinkKey}, [2]string{"m", jbForeignMgmt}, extra)
++		_, reason := jetboxVerifyLink(both, keys)
++		require.Equal(t, "the link repeats a parameter", reason, name)
++	}
++	// Одинокий «S» — обычный параметр: входит в сообщение, подписью не считается.
++	lone := "k=" + jbLinkKey + "&S=" + strings.SplitN(good, "&s=", 2)[1]
++	_, signed, _, hasSig, reason := jetboxLinkPairs(lone)
++	require.Empty(t, reason)
++	require.False(t, hasSig, "S= — не подпись")
++	require.Contains(t, string(jetboxLinkMessage(signed)), "\nS=")
++	_, reason = jetboxVerifyLink(lone, keys)
++	require.Equal(t, "the link is not signed", reason)
++
++	// Ключей нет — подпись не принимается вовсе.
++	_, reason = jetboxVerifyLink(good, jetboxLinkPublicKeys(""))
++	require.NotEmpty(t, reason)
++	// Мусор в списке ключей пропускается, годный ключ работает.
++	_, reason = jetboxVerifyLink(good, jetboxLinkPublicKeys("junk, "+jetboxTestLinkPublic()+" ,AAAA"))
++	require.Empty(t, reason)
++}
++
++func TestJetboxCanonicalManagement(t *testing.T) {
++	for _, c := range []struct{ a, b string }{
++		{"https://MGMT.Other-Server.example.:33073/", jbForeignMgmt},
++		{"https://x.example", "https://x.example:443"},
++		{"https://x.example:0443", "https://x.example:443"},
++		{"https://127.0.0.1:9", "https://127.0.0.1:9"},
++		{"https://[::1]", "https://[0:0::1]:443"},
++	} {
++		a, ok := jetboxCanonicalManagement(c.a)
++		require.True(t, ok, c.a)
++		b, ok := jetboxCanonicalManagement(c.b)
++		require.True(t, ok, c.b)
++		require.Equal(t, a, b)
++	}
++	for _, bad := range []string{"http://x.example", "https://x.example/path", "https://u@x.example", "https://x.example?q", "x.example", ""} {
++		_, ok := jetboxCanonicalManagement(bad)
++		require.False(t, ok, bad)
++	}
++	a, _ := jetboxCanonicalManagement("https://x.example:33073")
++	b, _ := jetboxCanonicalManagement("https://x.example")
++	require.NotEqual(t, a, b, "другой порт — другой management")
++}
++
++// Шлюз: management вне маски от обычного пользователя — только по подписанной ссылке на ровно этот
++// адрес (и ключ для Login); привилегированный и адрес в маске — как в 0008.
++func TestJetboxSignedLinkGate(t *testing.T) {
++	withManagementSuffix(t, jetboxTestSuffix)
++	withLinkSigningKeys(t, jetboxTestLinkPublic())
++	sshOff := &profilemanager.Config{ManagementURL: mustURL(t, "https://netbird.jet-net.net:443"), ServerSSHAllowed: boolPtr(false)}
++	setCfg := privilegedConfigChange{managementURL: jbForeignMgmt}
++	login := func(m, k string) privilegedConfigChange {
++		return privilegedConfigChange{managementURL: m, login: true, setupKey: k}
++	}
++	link := jbForeignLink()
++
++	// Без ссылки — отказ с текстом про подпись.
++	err := requirePrivilegeForConfigChange(userCtx(), sshOff, setCfg)
++	assertDenied(t, err)
++	require.Contains(t, gstatus.Convert(err).Message(), "outside *.jet-net.net requires a JetBox-signed link or ")
++	require.Contains(t, gstatus.Convert(err).Message(), "jetboxd ")
++
++	// Верная подпись, тот же m (с точностью до нормализации) — пропуск.
++	assertAllowed(t, requirePrivilegeForConfigChange(withLink(userCtx(), link), sshOff, setCfg))
++	assertAllowed(t, requirePrivilegeForConfigChange(withLink(userCtx(), link), nil,
++		privilegedConfigChange{managementURL: "https://MGMT.other-server.example.:33073/"}))
++	// Пробелы по краям m (после percent-decoding) — как в приложениях.
++	spaced := signedFragment(jetboxTestLinkKey(), [2]string{"k", jbLinkKey}, [2]string{"m", " " + jbForeignMgmt + " \t"})
++	require.Contains(t, spaced, "m=%20https")
++	assertAllowed(t, requirePrivilegeForConfigChange(withLink(userCtx(), spaced), sshOff, setCfg))
++	assertAllowed(t, requirePrivilegeForConfigChange(withLink(userCtx(), spaced), sshOff, login(jbForeignMgmt, jbLinkKey)))
++	// Остальное правило не меняется: http, путь, «_» в хосте — отказ и с пробелами.
++	for _, m := range []string{" http://mgmt.other-server.example:33073", " " + jbForeignMgmt + "/api", " https://mgmt_x.example:33073"} {
++		l := signedFragment(jetboxTestLinkKey(), [2]string{"k", jbLinkKey}, [2]string{"m", m})
++		assertDenied(t, requirePrivilegeForConfigChange(withLink(userCtx(), l), sshOff, setCfg))
++	}
++	// Ссылка целиком (с «#») — тоже.
++	assertAllowed(t, requirePrivilegeForConfigChange(withLink(userCtx(), "jetbox://connect#"+link), sshOff, setCfg))
++	// Login: m и k совпадают (k — без учёта регистра).
++	assertAllowed(t, requirePrivilegeForConfigChange(withLink(userCtx(), link), sshOff, login(jbForeignMgmt, strings.ToLower(jbLinkKey))))
++
++	// Подпись есть, но m или k другие — отказ.
++	assertDenied(t, requirePrivilegeForConfigChange(withLink(userCtx(), link), sshOff, privilegedConfigChange{managementURL: "https://evil.example"}))
++	assertDenied(t, requirePrivilegeForConfigChange(withLink(userCtx(), link), sshOff, privilegedConfigChange{managementURL: "https://mgmt.other-server.example"}))
++	assertDenied(t, requirePrivilegeForConfigChange(withLink(userCtx(), link), sshOff, login(jbForeignMgmt, "4E2BD0D4-0000-4000-8000-000000000099")))
++	assertDenied(t, requirePrivilegeForConfigChange(withLink(userCtx(), link), sshOff, login(jbForeignMgmt, "")))
++	// Повтор параметра, две ссылки, подделанная подпись — отказ.
++	assertDenied(t, requirePrivilegeForConfigChange(withLink(userCtx(), link+"&m="+jetboxPctEncode(jbForeignMgmt)), sshOff, setCfg))
++	assertDenied(t, requirePrivilegeForConfigChange(withLink(userCtx(), link, link), sshOff, setCfg))
++	_, other, _ := ed25519.GenerateKey(nil)
++	assertDenied(t, requirePrivilegeForConfigChange(withLink(userCtx(), signedFragment(other,
++		[2]string{"k", jbLinkKey}, [2]string{"m", jbForeignMgmt})), sshOff, setCfg))
++	// Ссылка без m (по умолчанию — наш адрес) чужой адрес не разрешает.
++	assertDenied(t, requirePrivilegeForConfigChange(withLink(userCtx(), signedFragment(jetboxTestLinkKey(),
++		[2]string{"k", jbLinkKey})), sshOff, setCfg))
++
++	// Привилегированный — без ссылки; в маске — без ссылки.
++	assertAllowed(t, requirePrivilegeForConfigChange(rootCtx(), sshOff, setCfg))
++	assertAllowed(t, requirePrivilegeForConfigChange(userCtx(), sshOff, privilegedConfigChange{managementURL: "https://box2.jet-net.net:443"}))
++	// Канал без учётных данных: подпись от личности не зависит; без неё — отказ.
++	assertAllowed(t, requirePrivilegeForConfigChange(withLink(noIdentityCtx(), link), sshOff, setCfg))
++	assertDenied(t, requirePrivilegeForConfigChange(noIdentityCtx(), sshOff, setCfg))
++	// Подпись разрешает только management: включить SSH по ней нельзя.
++	assertDenied(t, requirePrivilegeForConfigChange(withLink(userCtx(), link), sshOff,
++		privilegedConfigChange{managementURL: jbForeignMgmt, serverSSHAllowed: boolPtr(true)}))
++}
++
++// Боевые ключи: подпись тестовым ключом — отказ; ключей нет — маска строгая.
++func TestJetboxSignedLinkGateKeys(t *testing.T) {
++	withManagementSuffix(t, jetboxTestSuffix)
++	setCfg := privilegedConfigChange{managementURL: jbForeignMgmt}
++
++	withLinkSigningKeys(t, jetboxProductionLinkKeys)
++	assertDenied(t, requirePrivilegeForConfigChange(withLink(userCtx(), jbForeignLink()), nil, setCfg))
++
++	withLinkSigningKeys(t, "")
++	assertDenied(t, requirePrivilegeForConfigChange(withLink(userCtx(), jbForeignLink()), nil, setCfg))
++	if os.Getenv("JETBOX_BRAND_EXPECT") == "" {
++		require.Empty(t, jetboxbrand.LinkSigningKeys, "без -X ключей нет")
++	}
++}
++
++// Фрагмент несёт setup key: ни при пропуске, ни при отказе он не попадает в журнал службы.
++func TestJetboxSignedLinkNotLogged(t *testing.T) {
++	withManagementSuffix(t, jetboxTestSuffix)
++	withLinkSigningKeys(t, jetboxTestLinkPublic())
++	var buf bytes.Buffer
++	prevOut, prevLevel := log.StandardLogger().Out, log.GetLevel()
++	log.SetOutput(&buf)
++	log.SetLevel(log.TraceLevel)
++	t.Cleanup(func() { log.SetOutput(prevOut); log.SetLevel(prevLevel) })
++
++	link := jbForeignLink()
++	assertAllowed(t, requirePrivilegeForConfigChange(withLink(userCtx(), link), nil, privilegedConfigChange{managementURL: jbForeignMgmt, login: true, setupKey: jbLinkKey}))
++	assertDenied(t, requirePrivilegeForConfigChange(withLink(userCtx(), link), nil, privilegedConfigChange{managementURL: jbForeignMgmt, login: true, setupKey: "other"}))
++	assertDenied(t, requirePrivilegeForConfigChange(withLink(userCtx(), link+"&k=1"), nil, privilegedConfigChange{managementURL: jbForeignMgmt}))
++
++	out := buf.String()
++	require.Contains(t, out, "JetBox-signed link")
++	_, sig, _ := strings.Cut(link, "&s=")
++	for _, secret := range []string{jbLinkKey, strings.ToLower(jbLinkKey), "000000000002", sig[:16], "Lakeview", "sv-x-exit"} {
++		require.NotContains(t, out, secret)
++	}
++}
++
++func TestJetboxLinkMetadataNotForwarded(t *testing.T) {
++	md := metadata.Pairs("user-agent", "jetbox/1", jetboxLinkMetadataKey, jbForeignLink())
++	out := jetboxWithoutLinkMetadata(md)
++	require.Empty(t, out.Get(jetboxLinkMetadataKey))
++	require.Equal(t, []string{"jetbox/1"}, out.Get("user-agent"))
++	require.NotEmpty(t, md.Get(jetboxLinkMetadataKey), "исходные метаданные не меняются")
++}
++
++func TestJetboxSetConfigSignedLink(t *testing.T) {
++	withManagementSuffix(t, jetboxTestSuffix)
++	withLinkSigningKeys(t, jetboxTestLinkPublic())
++	s, _, profName, username, cfgPath := setupServerWithProfile(t)
++	_, err := profilemanager.UpdateOrCreateConfig(profilemanager.ConfigInput{
++		ConfigPath:       cfgPath,
++		ManagementURL:    "https://netbird.jet-net.net:443",
++		ServerSSHAllowed: boolPtr(false),
++	})
++	require.NoError(t, err)
++	req := &proto.SetConfigRequest{ProfileName: profName, Username: username, ManagementUrl: jbForeignMgmt}
++	stored := func() string {
++		c, err := profilemanager.GetExistingConfig(cfgPath)
++		require.NoError(t, err)
++		return c.ManagementURL.String()
++	}
++
++	_, err = s.SetConfig(userCtx(), req)
++	assertDenied(t, err)
++	require.Equal(t, "https://netbird.jet-net.net:443", stored())
++
++	_, err = s.SetConfig(withLink(userCtx(), signedFragment(jetboxTestLinkKey(),
++		[2]string{"k", jbLinkKey}, [2]string{"m", "https://evil.example"})), req)
++	assertDenied(t, err)
++	require.Equal(t, "https://netbird.jet-net.net:443", stored())
++
++	_, err = s.SetConfig(withLink(userCtx(), jbForeignLink()), req)
++	require.NoError(t, err)
++	require.Equal(t, jbForeignMgmt, stored())
++}
++
++func TestJetboxLoginSignedLink(t *testing.T) {
++	withManagementSuffix(t, jetboxTestSuffix)
++	withLinkSigningKeys(t, jetboxTestLinkPublic())
++	s, _, activeProfile, username, _ := setupServerWithProfile(t)
++	s.rootCtx = internal.CtxInitState(context.Background())
++
++	target := "jetbox-target"
++	targetPath := filepath.Join(profilemanager.DefaultConfigPathDir, target+".json")
++	_, err := profilemanager.UpdateOrCreateConfig(profilemanager.ConfigInput{
++		ConfigPath:       targetPath,
++		ManagementURL:    "https://netbird.jet-net.net:443",
++		ServerSSHAllowed: boolPtr(false),
++	})
++	require.NoError(t, err)
++	link := signedFragment(jetboxTestLinkKey(), [2]string{"k", jbLinkKey}, [2]string{"m", unreachableManagementURL})
++	req := func(key string) *proto.LoginRequest {
++		return &proto.LoginRequest{ProfileName: &target, Username: &username, SetupKey: key, ManagementUrl: unreachableManagementURL}
++	}
++	mgmt := func() string {
++		c, err := profilemanager.GetExistingConfig(targetPath)
++		require.NoError(t, err)
++		return c.ManagementURL.String()
++	}
++
++	// Подпись верна, но ключ другой — отказ до любых действий.
++	_, err = s.Login(withLink(userCtx(), link), req("4E2BD0D4-0000-4000-8000-000000000099"))
++	assertDenied(t, err)
++	active, err := s.profileManager.GetActiveProfileState()
++	require.NoError(t, err)
++	require.Equal(t, profilemanager.ID(activeProfile), active.ID)
++	require.Equal(t, "https://netbird.jet-net.net:443", mgmt())
++
++	// m и k совпадают — проверку прав проходит; дальше вход упирается в недоступный адрес.
++	ctx, cancel := context.WithTimeout(withLink(userCtx(), link), 3*time.Second)
++	t.Cleanup(cancel)
++	_, err = s.Login(ctx, req(jbLinkKey))
++	require.Error(t, err)
++	require.NotEqual(t, codes.PermissionDenied, gstatus.Code(err), "подписанная ссылка должна пропустить: %v", err)
++	require.True(t, strings.HasPrefix(mgmt(), unreachableManagementURL), "адрес из ссылки записан: %s", mgmt())
++}
+diff --git a/client/server/jetbox_mgmt_mask.go b/client/server/jetbox_mgmt_mask.go
+index 12430ed..860defa 100644
+--- a/client/server/jetbox_mgmt_mask.go
++++ b/client/server/jetbox_mgmt_mask.go
+@@ -15,7 +15,8 @@ import (
+ // JetBox: служба работает от root/SYSTEM и применяет маршруты, выход и DNS, которые раздаёт
+ // management, для всей системы. Перевести её на чужой management обычный пользователь не
+ // должен (docs/SERVICE-SOCKET-ACCESS.md, вариант Б): адрес вне *<AllowedManagementSuffix>
+-// принимается только от привилегированного вызывающего. Пустой суффикс — апстрим.
++// принимается только от привилегированного вызывающего или по ссылке, подписанной ключом
++// «JetBox safety» (jetbox_link_sign.go). Пустой суффикс — апстрим.
+ 
+ // jetboxManagementSuffix — переменная ради тестов; в сборке — значение -X.
+ var jetboxManagementSuffix = func() string { return jetboxbrand.AllowedManagementSuffix }
+@@ -29,41 +30,69 @@ func jetboxManagementAllowed(raw, suffix string) bool {
+ 	if suffix == "" {
+ 		return true
+ 	}
++	host, _, isIP, ok := jetboxParseManagement(raw)
++	if !ok || isIP {
++		return false
++	}
++	suffix = strings.ToLower(suffix)
++	return strings.HasSuffix(host, suffix) && len(host) > len(suffix)
++}
++
++// jetboxParseManagement — разбор адреса по правилу маски (без суффикса): хост — в нижнем
++// регистре без одной завершающей точки, порт — число 1–65535 без ведущих нулей или пусто.
++// IP-адрес — ok с isIP (маска его не пускает, подписанная ссылка — может).
++func jetboxParseManagement(raw string) (host, port string, isIP, ok bool) {
+ 	u, err := url.Parse(raw)
+ 	if err != nil || u.Scheme != "https" || u.User != nil || u.Opaque != "" {
+-		return false
++		return "", "", false, false
+ 	}
+ 	if u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || strings.Contains(raw, "#") {
+-		return false
++		return "", "", false, false
+ 	}
+ 	if u.Path != "" && u.Path != "/" {
+-		return false
++		return "", "", false, false
+ 	}
+ 	if strings.HasSuffix(u.Host, ":") { // «host:» — двоеточие без порта
+-		return false
++		return "", "", false, false
+ 	}
+ 	if p := u.Port(); p != "" {
+ 		n, err := strconv.Atoi(p)
+ 		if err != nil || n < 1 || n > 65535 {
+-			return false
++			return "", "", false, false
+ 		}
++		port = strconv.Itoa(n)
+ 	}
+-	host := strings.TrimSuffix(strings.ToLower(u.Hostname()), ".")
+-	if host == "" || net.ParseIP(host) != nil {
+-		return false
++	host = strings.TrimSuffix(strings.ToLower(u.Hostname()), ".")
++	if host == "" {
++		return "", "", false, false
++	}
++	if ip := net.ParseIP(host); ip != nil {
++		return ip.String(), port, true, true
+ 	}
+ 	for _, r := range host {
+ 		if !(r >= 'a' && r <= 'z' || r >= '0' && r <= '9' || r == '-' || r == '.') {
+-			return false
++			return "", "", false, false
+ 		}
+ 	}
+ 	for _, label := range strings.Split(host, ".") {
+ 		if label == "" {
+-			return false
++			return "", "", false, false
+ 		}
+ 	}
+-	suffix = strings.ToLower(suffix)
+-	return strings.HasSuffix(host, suffix) && len(host) > len(suffix)
++	return host, port, false, true
++}
++
++// jetboxCanonicalManagement — адрес для сравнения «тот же management»: https://хост:порт,
++// порт по умолчанию 443. Не разобрался по правилу маски — ok=false.
++func jetboxCanonicalManagement(raw string) (string, bool) {
++	host, port, _, ok := jetboxParseManagement(raw)
++	if !ok {
++		return "", false
++	}
++	if port == "" {
++		port = "443"
++	}
++	return "https://" + net.JoinHostPort(host, port), true
+ }
+ 
+ // jetboxRequirePrivilegeForForeignManagement — часть requirePrivilegeForConfigChange: смена
+@@ -77,7 +106,8 @@ func jetboxRequirePrivilegeForForeignManagement(ctx context.Context, stored *pro
+ 	if stored != nil && sameManagementURL(stored.ManagementURL, change.managementURL) {
+ 		return nil
+ 	}
+-	return denyPrivileged(ctx,
++	// Привилегированный — пропуск; обычный — только с подписанной ссылкой (jetbox_link_sign.go).
++	return jetboxForeignManagementDecision(ctx, change,
+ 		"connecting to a management server outside *"+suffix,
+ 		strings.ReplaceAll(ipcauth.UpCommand("-m "+change.managementURL), "netbird ", "jetboxd "))
+ }
+diff --git a/client/server/server.go b/client/server/server.go
+index 3f26b56..3299b66 100644
+--- a/client/server/server.go
++++ b/client/server/server.go
+@@ -1002,7 +1002,7 @@ func (s *Server) WaitSSOLogin(callerCtx context.Context, msg *proto.WaitSSOLogin
+ 
+ 	md, ok := metadata.FromIncomingContext(callerCtx)
+ 	if ok {
+-		ctx = metadata.NewOutgoingContext(ctx, md)
++		ctx = metadata.NewOutgoingContext(ctx, jetboxWithoutLinkMetadata(md))
+ 	}
+ 
+ 	if msg.Hostname != "" {
+@@ -1208,7 +1208,7 @@ func (s *Server) Up(callerCtx context.Context, msg *proto.UpRequest) (*proto.UpR
+ 	ctx, cancel := context.WithCancel(s.rootCtx)
+ 	md, ok := metadata.FromIncomingContext(callerCtx)
+ 	if ok {
+-		ctx = metadata.NewOutgoingContext(ctx, md)
++		ctx = metadata.NewOutgoingContext(ctx, jetboxWithoutLinkMetadata(md))
+ 	}
+ 
+ 	s.actCancel = cancel
+@@ -2972,7 +2972,7 @@ func (s *Server) authorizeAndPrepareLogin(callerCtx context.Context, msg *proto.
+ 	}
+ 	ctx, cancel := context.WithCancel(callerCtx)
+ 	if md, ok := metadata.FromIncomingContext(callerCtx); ok {
+-		ctx = metadata.NewOutgoingContext(ctx, md)
++		ctx = metadata.NewOutgoingContext(ctx, jetboxWithoutLinkMetadata(md))
+ 	}
+ 	s.actCancel = cancel
+ 	s.mutex.Unlock()
+diff --git a/client/server/ssh_gate.go b/client/server/ssh_gate.go
+index e72d7c0..dbac3cb 100644
+--- a/client/server/ssh_gate.go
++++ b/client/server/ssh_gate.go
+@@ -49,6 +49,10 @@ type privilegedConfigChange struct {
+ 	disableSSHAuth      *bool
+ 	enableLocalMetrics  *bool
+ 	localMetricsAddress *string
++
++	// JetBox: подписанная ссылка для Login сверяется и по setup key (jetbox_link_sign.go).
++	login    bool
++	setupKey string
+ }
+ 
+ func privilegedChangeFromSetConfig(msg *proto.SetConfigRequest) privilegedConfigChange {
+@@ -72,6 +76,8 @@ func privilegedChangeFromLogin(msg *proto.LoginRequest) privilegedConfigChange {
+ 		disableSSHAuth:      msg.DisableSSHAuth,
+ 		enableLocalMetrics:  msg.EnableLocalMetrics,
+ 		localMetricsAddress: msg.LocalMetricsAddress,
++		login:               true,
++		setupKey:            msg.GetSetupKey(),
+ 	}
+ }
+ 
+diff --git a/client/server/testdata/jetbox-link-signature-vectors.json b/client/server/testdata/jetbox-link-signature-vectors.json
+new file mode 100644
+index 0000000..adca53b
+--- /dev/null
++++ b/client/server/testdata/jetbox-link-signature-vectors.json
+@@ -0,0 +1,54 @@
++{
++  "about": "JetBox safety v1 — test vectors. TEST key only (private = bytes 0x00..0x1f); never the production key.",
++  "format": "s = base64url(no padding) Ed25519 over b'JetBox safety v1\\n' + 'name=value\\n' for every fragment param except s, sorted by name (UTF-8 bytes), values percent-decoded",
++  "test_public_key_b64": "A6EHv/POEL4dcN0Y50vAmWfk1jCbpQ1fHdyGZBJVMbg=",
++  "cases": [
++    {
++      "name": "full, https",
++      "link": "https://api.jetbox.example/connect#k=4E2BD0D4-0000-4000-8000-000000000001&m=https%3A%2F%2Fnet.jetbox.example&e=sv-demo-exit&n=Caf%C3%A9%20Home%2B1&b=100.64.0.7&s=XY_KvXXY0YNGAxTwvJ_htjoL8Cm21W32NSuBWtG_CydTZeRFNku3RjxtLw7Todmn0WcstEA1Wjru0b24cCP3AA",
++      "valid": true,
++      "message_b64": "SmV0Qm94IHNhZmV0eSB2MQpiPTEwMC42NC4wLjcKZT1zdi1kZW1vLWV4aXQKaz00RTJCRDBENC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDAwMDEKbT1odHRwczovL25ldC5qZXRib3guZXhhbXBsZQpuPUNhZsOpIEhvbWUrMQo="
++    },
++    {
++      "name": "same fragment via jetbox://",
++      "link": "jetbox://connect#k=4E2BD0D4-0000-4000-8000-000000000001&m=https%3A%2F%2Fnet.jetbox.example&e=sv-demo-exit&n=Caf%C3%A9%20Home%2B1&b=100.64.0.7&s=XY_KvXXY0YNGAxTwvJ_htjoL8Cm21W32NSuBWtG_CydTZeRFNku3RjxtLw7Todmn0WcstEA1Wjru0b24cCP3AA",
++      "valid": true
++    },
++    {
++      "name": "any host, any server, signed",
++      "link": "https://setup.anywhere.example/connect#k=4E2BD0D4-0000-4000-8000-000000000002&m=https%3A%2F%2Fmgmt.other-server.example%3A33073&e=sv-x-exit&n=Lakeview%20Home&s=mt-qpzzT_5f_IsHNAG_1qWVxqGn_0FxVqFi6lmYHeby5P22hYuTl8jD5bH7__jg_YvewiJCeW72HAToP5aPBDg",
++      "valid": true,
++      "message_b64": "SmV0Qm94IHNhZmV0eSB2MQplPXN2LXgtZXhpdAprPTRFMkJEMEQ0LTAwMDAtNDAwMC04MDAwLTAwMDAwMDAwMDAwMgptPWh0dHBzOi8vbWdtdC5vdGhlci1zZXJ2ZXIuZXhhbXBsZTozMzA3MwpuPUxha2V2aWV3IEhvbWUK"
++    },
++    {
++      "name": "server replaced after signing",
++      "link": "https://api.jetbox.example/connect#k=4E2BD0D4-0000-4000-8000-000000000001&m=https%3A%2F%2Fevil.example&e=sv-demo-exit&n=Caf%C3%A9%20Home%2B1&b=100.64.0.7&s=XY_KvXXY0YNGAxTwvJ_htjoL8Cm21W32NSuBWtG_CydTZeRFNku3RjxtLw7Todmn0WcstEA1Wjru0b24cCP3AA",
++      "valid": false
++    },
++    {
++      "name": "box ip replaced",
++      "link": "https://api.jetbox.example/connect#k=4E2BD0D4-0000-4000-8000-000000000001&m=https%3A%2F%2Fnet.jetbox.example&e=sv-demo-exit&n=Caf%C3%A9%20Home%2B1&b=100.64.0.9&s=XY_KvXXY0YNGAxTwvJ_htjoL8Cm21W32NSuBWtG_CydTZeRFNku3RjxtLw7Todmn0WcstEA1Wjru0b24cCP3AA",
++      "valid": false
++    },
++    {
++      "name": "param appended after signing",
++      "link": "https://api.jetbox.example/connect#k=4E2BD0D4-0000-4000-8000-000000000001&m=https%3A%2F%2Fnet.jetbox.example&e=sv-demo-exit&n=Caf%C3%A9%20Home%2B1&b=100.64.0.7&s=XY_KvXXY0YNGAxTwvJ_htjoL8Cm21W32NSuBWtG_CydTZeRFNku3RjxtLw7Todmn0WcstEA1Wjru0b24cCP3AA&x=0",
++      "valid": false
++    },
++    {
++      "name": "signed by unknown key",
++      "link": "https://api.jetbox.example/connect#k=4E2BD0D4-0000-4000-8000-000000000001&m=https%3A%2F%2Fnet.jetbox.example&e=sv-demo-exit&s=tkS4D_FtOePBgVbfJ_tPmzFx-IaEXPiTYxnCGRAIIV2jb5M4vRm46LMD3cNjikRfIGK0nsMD3j_ODonFzJ8qBQ",
++      "valid": false
++    },
++    {
++      "name": "no signature",
++      "link": "https://api.jetbox.example/connect#k=4E2BD0D4-0000-4000-8000-000000000001&m=https%3A%2F%2Fnet.jetbox.example&e=sv-demo-exit",
++      "valid": false
++    },
++    {
++      "name": "duplicate s",
++      "link": "https://api.jetbox.example/connect#k=4E2BD0D4-0000-4000-8000-000000000001&m=https%3A%2F%2Fnet.jetbox.example&e=sv-demo-exit&n=Caf%C3%A9%20Home%2B1&b=100.64.0.7&s=XY_KvXXY0YNGAxTwvJ_htjoL8Cm21W32NSuBWtG_CydTZeRFNku3RjxtLw7Todmn0WcstEA1Wjru0b24cCP3AA&s=AAAA",
++      "valid": false
++    }
++  ]
++}

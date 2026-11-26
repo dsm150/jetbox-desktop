@@ -305,5 +305,10 @@ Section "Uninstall"
   ; Настройки приложения текущего пользователя (%APPDATA%\JetBox)
   SetShellVarContext current
   RMDir /r "$APPDATA\JetBox"
+  ; Токен входа по почте (%LOCALAPPDATA%\JetBox\app-token.bin, DPAPI): только его файлы,
+  ; каталог — если опустел.
+  Delete "$LOCALAPPDATA\JetBox\app-token.bin"
+  Delete "$LOCALAPPDATA\JetBox\app-token.bin.tmp"
+  RMDir "$LOCALAPPDATA\JetBox"
   SetShellVarContext all
 SectionEnd

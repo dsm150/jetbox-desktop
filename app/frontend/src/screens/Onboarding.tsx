@@ -7,7 +7,7 @@ import { Mark } from "./Mark";
 import { Shield } from "./Shield";
 
 // «JetBox не подключён» — главный экран мобильных без коробки: выключенный щит (не кнопка),
-// внизу карточка с подсказкой открыть ссылку.
+// внизу карточка с подсказкой открыть ссылку и «Войти по рабочей почте».
 export function NoBox({ s, onSettings }: { s: State; onSettings: () => void }) {
   return (
     <div className="screen home">
@@ -20,6 +20,9 @@ export function NoBox({ s, onSettings }: { s: State; onSettings: () => void }) {
       <section className="dock nobox">
         <h2>{t(s.lang, "nobox.title")}</h2>
         <p>{t(s.lang, "nobox.body")}</p>
+        {s.loginAvailable && (
+          <button className="link" disabled={s.busy} onClick={() => send("loginStart")}>{t(s.lang, "nobox.login")}</button>
+        )}
       </section>
     </div>
   );
@@ -44,6 +47,7 @@ export function Ready({ s }: { s: State }) {
         <button className="link inline" onClick={() => send("openPrivacy")}>{t(s.lang, "privacy.more")}</button>
       </p>
       <button className="primary" disabled={s.busy} onClick={() => send("connect")}>{t(s.lang, "ready.button")}</button>
+      <button className="secondary" disabled={s.busy} onClick={() => send("cancelSwitch")}>{t(s.lang, "common.cancel")}</button>
     </div>
   );
 }

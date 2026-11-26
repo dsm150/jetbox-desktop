@@ -19,6 +19,8 @@ import (
 
 	"github.com/dsm150/jetbox-desktop/app/controller"
 	"github.com/dsm150/jetbox-desktop/app/icons"
+	"github.com/dsm150/jetbox-desktop/core/apptoken"
+	"github.com/dsm150/jetbox-desktop/core/cabinetapi"
 	"github.com/dsm150/jetbox-desktop/core/daemonclient"
 	"github.com/dsm150/jetbox-desktop/core/flow"
 	"github.com/dsm150/jetbox-desktop/core/homeprobe"
@@ -55,14 +57,37 @@ func hasArg(args []string, want string) bool {
 	return false
 }
 
-// linkFromArgs — ссылка jetbox:// из аргументов (Windows передаёт её в argv).
+// linkFromArgs — ссылка из аргументов (Windows передаёт её в argv): jetbox:… или http(s)://…#… с
+// непустым фрагментом — подписанная ссылка принимается с любым хостом (решение владельца 26.11);
+// что она наша и подписана, решает jetboxlink.Parse.
 func linkFromArgs(args []string) string {
 	for _, a := range args {
-		if strings.HasPrefix(strings.ToLower(strings.TrimSpace(a)), "jetbox:") {
-			return strings.TrimSpace(a)
+		a = strings.TrimSpace(a)
+		l := strings.ToLower(a)
+		if strings.HasPrefix(l, "jetbox:") {
+			return a
+		}
+		if (strings.HasPrefix(l, "https://") || strings.HasPrefix(l, "http://")) &&
+			strings.Contains(a, "#") && !strings.HasSuffix(a, "#") {
+			return a
 		}
 	}
 	return ""
+}
+
+// newCabinet — клиент API приложения в Кабинете (вход по почте, «Выйти», «Удалить аккаунт»).
+// Имя устройства — как у NetBird (JetBox-Windows / JetBox-Mac), не имя компьютера.
+func newCabinet(lang string) *cabinetapi.Client {
+	name, os := "JetBox-Windows", "windows"
+	if runtime.GOOS == "darwin" {
+		name, os = "JetBox-Mac", "macos"
+	}
+	return &cabinetapi.Client{
+		UserAgent:  name + "/" + version,
+		Platform:   os,
+		DeviceName: platform.DeviceName,
+		Lang:       lang,
+	}
 }
 
 func main() {
@@ -150,8 +175,12 @@ func main() {
 	})
 
 	b.attach(app, win)
-	ctl := controller.New(engine, client, probe, b.publish, lang, version,
-		controller.Options{OtherVPN: det.Hook()})
+	ctl := controller.New(engine, client, probe, b.publish, lang, version, controller.Options{
+		OtherVPN: det.Hook(),
+		Cabinet:  newCabinet(lang),
+		Tokens:   apptoken.New(apptoken.Dir()),
+		Logf:     log.Printf,
+	})
 	b.ctl = ctl
 	b.tray = newTray(app, b, lang)
 	b.auto, b.dir = newAutostart(), settingsDir()

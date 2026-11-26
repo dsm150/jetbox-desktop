@@ -60,10 +60,11 @@ func (e *testEngine) Exits(context.Context) ([]exitpick.Candidate, error) {
 	e.enter("Exits")
 	return []exitpick.Candidate{{ID: "a", Selected: true}, {ID: "b"}}, nil
 }
-func (e *testEngine) Reconcile(context.Context) error  { e.enter("Reconcile"); return nil }
-func (e *testEngine) Disconnect(context.Context) error { e.enter("Disconnect"); return nil }
-func (e *testEngine) Reconnect(context.Context) error  { e.enter("Reconnect"); return nil }
-func (e *testEngine) Forget(context.Context) error     { e.enter("Forget"); return nil }
+func (e *testEngine) Reconcile(context.Context) error     { e.enter("Reconcile"); return nil }
+func (e *testEngine) Disconnect(context.Context) error    { e.enter("Disconnect"); return nil }
+func (e *testEngine) Reconnect(context.Context) error     { e.enter("Reconnect"); return nil }
+func (e *testEngine) Forget(context.Context) error        { e.enter("Forget"); return nil }
+func (e *testEngine) ForgetRevoked(context.Context) error { e.enter("ForgetRevoked"); return nil }
 func (e *testEngine) SetAutoConnect(_ context.Context, on bool) error {
 	e.enter("SetAutoConnect")
 	e.mu.Lock()
@@ -334,5 +335,17 @@ func TestActionAfterQuitIsCanceled(t *testing.T) {
 	b.quit() // повторный выход не ждёт действие, взятое после флага
 	if time.Since(start) > time.Second {
 		t.Fatal("выход ждал действие, начатое после него")
+	}
+}
+
+// Адрес поддержки из ответа Кабинета — только простая почта для mailto.
+func TestSupportAddr(t *testing.T) {
+	for addr, want := range map[string]bool{
+		"help@example.com": true, "": false, "help@example.com?subject=x": false, "javascript:alert(1)@x.com": false,
+		"a b@example.com": false, "help@example.com/../x": false, "notanemail": false,
+	} {
+		if got := supportAddr(addr); got != want {
+			t.Errorf("%q: %v", addr, got)
+		}
 	}
 }

@@ -8,10 +8,13 @@ import (
 	"testing"
 
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/test/bufconn"
 
 	"github.com/netbirdio/netbird/client/proto"
 
+	"github.com/dsm150/jetbox-desktop/core/jetboxlink"
+	"github.com/dsm150/jetbox-desktop/core/jetboxlink/linktest"
 	"github.com/dsm150/jetbox-desktop/core/platform"
 )
 
@@ -34,12 +37,22 @@ type fakeServer struct {
 	added      *proto.AddProfileRequest
 	switched   *proto.SwitchProfileRequest
 	removed    *proto.RemoveProfileRequest
-	needsSSO   bool // Login просит вход через браузер
-	bigPeers   int  // Status отдаёт столько пиров по 1 КБ (проверка лимита сообщения)
+	needsSSO   bool     // Login просит вход через браузер
+	bigPeers   int      // Status отдаёт столько пиров по 1 КБ (проверка лимита сообщения)
+	setLinks   []string // метаданные jetbox-link каждого SetConfig ("" — нет)
+	loginLink  string   // метаданные jetbox-link последнего Login
+	statusLink string   // метаданные jetbox-link последнего Status
 }
 
-func (f *fakeServer) Status(_ context.Context, r *proto.StatusRequest) (*proto.StatusResponse, error) {
+// incomingLink — значение метаданных jetbox-link вызова ("" — нет; несколько — через «|»).
+func incomingLink(ctx context.Context) string {
+	md, _ := metadata.FromIncomingContext(ctx)
+	return strings.Join(md.Get(LinkMetadataKey), "|")
+}
+
+func (f *fakeServer) Status(ctx context.Context, r *proto.StatusRequest) (*proto.StatusResponse, error) {
 	f.status = r
+	f.statusLink = incomingLink(ctx)
 	resp := &proto.StatusResponse{Status: "Connected", DaemonVersion: "0.81.4+jetbox.1"}
 	if f.bigPeers > 0 {
 		pad := strings.Repeat("x", 1024)
@@ -77,7 +90,8 @@ func (f *fakeServer) RemoveProfile(_ context.Context, r *proto.RemoveProfileRequ
 	f.removed = r
 	return &proto.RemoveProfileResponse{}, nil
 }
-func (f *fakeServer) SetConfig(_ context.Context, r *proto.SetConfigRequest) (*proto.SetConfigResponse, error) {
+func (f *fakeServer) SetConfig(ctx context.Context, r *proto.SetConfigRequest) (*proto.SetConfigResponse, error) {
+	f.setLinks = append(f.setLinks, incomingLink(ctx))
 	f.setConfig = r
 	f.setConfigs = append(f.setConfigs, r)
 	if err := f.setErr[r.GetProfileName()]; err != nil {
@@ -85,8 +99,9 @@ func (f *fakeServer) SetConfig(_ context.Context, r *proto.SetConfigRequest) (*p
 	}
 	return &proto.SetConfigResponse{}, nil
 }
-func (f *fakeServer) Login(_ context.Context, r *proto.LoginRequest) (*proto.LoginResponse, error) {
+func (f *fakeServer) Login(ctx context.Context, r *proto.LoginRequest) (*proto.LoginResponse, error) {
 	f.login = r
+	f.loginLink = incomingLink(ctx)
 	return &proto.LoginResponse{NeedsSSOLogin: f.needsSSO}, nil
 }
 func (f *fakeServer) Up(context.Context, *proto.UpRequest) (*proto.UpResponse, error) {
@@ -472,5 +487,74 @@ func TestAddProfileForCallerNotForeignActive(t *testing.T) {
 	fakeUser(t, "IVAN")
 	if _, user, err = c.AddProfile(context.Background(), "jetbox-2"); err != nil || user != "ivan" {
 		t.Fatal(user, err)
+	}
+}
+
+// JetBox safety (патч службы 0009): фрагмент подписанной ссылки уходит метаданными jetbox-link
+// только на SetConfig с management и на Login; SetConfig выключения SSH и прочие вызовы — без него.
+func TestLinkMetadataOnSetConfigAndLogin(t *testing.T) {
+	const frag = "k=0EF79C2F-1A34-4B21-9C0D-1BF529332998&m=https%3A%2F%2Fmgmt.example&s=AAAA" // выдуманный
+	c, fs := newTestClient(t)
+	ctx := WithLink(context.Background(), frag)
+	if err := c.Configure(ctx, "https://mgmt.example", "JetBox", 51830); err != nil {
+		t.Fatal(err)
+	}
+	if len(fs.setLinks) != 2 || fs.setLinks[0] != "" || fs.setLinks[1] != frag {
+		t.Fatalf("SetConfig: %q", fs.setLinks)
+	}
+	if err := c.ConfigureProfile(ctx, "0123abcd", "ivan", "https://mgmt.example", "JetBox", 51830); err != nil {
+		t.Fatal(err)
+	}
+	if len(fs.setLinks) != 4 || fs.setLinks[2] != "" || fs.setLinks[3] != frag {
+		t.Fatalf("SetConfig профиля: %q", fs.setLinks)
+	}
+	if _, err := c.Login(ctx, "0EF79C2F-1A34-4B21-9C0D-1BF529332998", "https://mgmt.example"); err != nil || fs.loginLink != frag {
+		t.Fatalf("Login: %v %q", err, fs.loginLink)
+	}
+	fs.loginLink = ""
+	if _, err := c.LoginProfile(ctx, "0123abcd", "ivan", "0EF79C2F-1A34-4B21-9C0D-1BF529332998", "https://mgmt.example"); err != nil || fs.loginLink != frag {
+		t.Fatalf("LoginProfile: %v %q", err, fs.loginLink)
+	}
+	if _, err := c.Status(ctx); err != nil || fs.statusLink != "" {
+		t.Fatalf("Status с метаданными: %v %q", err, fs.statusLink)
+	}
+	if err := c.SetDisableAutoConnect(ctx, true); err != nil || fs.setLinks[len(fs.setLinks)-1] != "" {
+		t.Fatalf("SetDisableAutoConnect: %v %q", err, fs.setLinks)
+	}
+}
+
+func TestNoLinkMetadataWithoutSignedLink(t *testing.T) {
+	c, fs := newTestClient(t)
+	ctx := WithLink(context.Background(), "")
+	if err := c.Configure(ctx, "https://netbird.jet-net.net", "JetBox", 51830); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.Login(ctx, "0EF79C2F-1A34-4B21-9C0D-1BF529332998", "https://netbird.jet-net.net"); err != nil {
+		t.Fatal(err)
+	}
+	if fs.setLinks[0] != "" || fs.setLinks[1] != "" || fs.loginLink != "" {
+		t.Fatalf("метаданные без подписи: %q %q", fs.setLinks, fs.loginLink)
+	}
+}
+
+// Сырой UTF-8 во фрагменте (n=Кафе) — в метаданных %XX: grpc-go иначе роняет вызов, а подпись
+// после раскодирования службой сходится.
+func TestLinkMetadataNonASCII(t *testing.T) {
+	raw := linktest.Sign("jetbox://connect#k=0EF79C2F-1A34-4B21-9C0D-1BF529332998&m=https%3A%2F%2Fmgmt.example&n=Кафе\t1")
+	_, frag, _ := strings.Cut(raw, "#")
+	c, fs := newTestClient(t)
+	ctx := WithLink(context.Background(), frag)
+	if err := c.Configure(ctx, "https://mgmt.example", "JetBox", 51830); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.Login(ctx, "0EF79C2F-1A34-4B21-9C0D-1BF529332998", "https://mgmt.example"); err != nil {
+		t.Fatal(err)
+	}
+	got := fs.loginLink
+	if !strings.Contains(got, "n=%D0%9A%D0%B0%D1%84%D0%B5%091") || fs.setLinks[1] != got {
+		t.Fatalf("метаданные %q", got)
+	}
+	if !jetboxlink.VerifyFragment(got, linktest.Keys()) {
+		t.Fatal("подпись после кодирования не сошлась")
 	}
 }

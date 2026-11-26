@@ -17,11 +17,22 @@ import (
 	"github.com/dsm150/jetbox-desktop/core/exitpick"
 	"github.com/dsm150/jetbox-desktop/core/flow"
 	"github.com/dsm150/jetbox-desktop/core/jetboxlink"
+	"github.com/dsm150/jetbox-desktop/core/jetboxlink/linktest"
 )
 
 const key = "0EF79C2F-1A34-4B21-9C0D-1BF529332998"
-const demoLink = "jetbox://connect/#k=" + key + "&m=https%3A%2F%2Fnetbird.jet-net.net&e=sv-demo-exit&n=Demo"
-const otherLink = "jetbox://connect/#k=1EF79C2F-1A34-4B21-9C0D-1BF529332999&m=https%3A%2F%2Fnetbird.jet-net.net&e=other-exit&n=Other"
+
+// Ссылки подписаны тестовым ключом векторов JetBox safety; контроллер тестов принимает его (withKeys).
+var demoLink = linktest.Sign("jetbox://connect/#k=" + key + "&m=https%3A%2F%2Fnetbird.jet-net.net&e=sv-demo-exit&n=Demo")
+var otherLink = linktest.Sign("jetbox://connect/#k=1EF79C2F-1A34-4B21-9C0D-1BF529332999&m=https%3A%2F%2Fnetbird.jet-net.net&e=other-exit&n=Other")
+
+// withKeys — тестовый ключ подписи ссылок, если тест не задал свои.
+func withKeys(o Options) Options {
+	if o.LinkKeys == nil {
+		o.LinkKeys = linktest.Keys()
+	}
+	return o
+}
 
 type fakeEngine struct {
 	mu        sync.Mutex
@@ -35,13 +46,15 @@ type fakeEngine struct {
 	exits     []exitpick.Candidate // ответ Exits
 	exitsErr  error
 	forgetErr error
-	acErr     error // SetAutoConnect
-	opts      []flow.Options
-	links     []jetboxlink.Payload
-	calls     []string
-	chosen    string
-	block     chan struct{} // не nil — вызовы службы ждут, пока его не закроют
-	entered   chan string   // не nil — сигнал о входе в вызов
+	// commitOnErr — Connect с ошибкой всё же записал коробку (сбой Up после фиксации).
+	commitOnErr bool
+	acErr       error // SetAutoConnect
+	opts        []flow.Options
+	links       []jetboxlink.Payload
+	calls       []string
+	chosen      string
+	block       chan struct{} // не nil — вызовы службы ждут, пока его не закроют
+	entered     chan string   // не nil — сигнал о входе в вызов
 }
 
 // enter отмечает вызов и, если надо, ждёт block (без блокировки f.mu).
@@ -78,8 +91,9 @@ func (f *fakeEngine) Connect(_ context.Context, l jetboxlink.Payload, o flow.Opt
 	defer f.mu.Unlock()
 	f.opts = append(f.opts, o)
 	f.links = append(f.links, l)
-	if f.err == nil {
-		f.box, f.hasBox = flow.Box{Identity: l.BoxIdentity(), Name: l.DisplayName(), ExitNode: f.res.ExitID}, true
+	if f.err == nil || f.commitOnErr {
+		f.box, f.hasBox = flow.Box{Identity: l.BoxIdentity(), Name: l.DisplayName(), ExitNode: f.res.ExitID,
+			KeyFingerprint: l.KeyFingerprint(), ManagementURL: l.ManagementURL}, true
 	}
 	return f.res, f.err
 }
@@ -131,6 +145,13 @@ func (f *fakeEngine) Forget(context.Context) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.hasBox, f.box = false, flow.Box{} // core/flow забывает коробку всегда
+	return f.forgetErr
+}
+func (f *fakeEngine) ForgetRevoked(context.Context) error {
+	f.enter("ForgetRevoked")
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.hasBox, f.box = false, flow.Box{}
 	return f.forgetErr
 }
 func (f *fakeEngine) SetAutoConnect(_ context.Context, on bool) error {
@@ -208,7 +229,7 @@ func newCtl(e *fakeEngine, s *fakeStatus) (*Controller, *[]State) {
 
 func newCtlOpts(e *fakeEngine, s *fakeStatus, o Options) (*Controller, *[]State) {
 	var seen []State
-	c := New(e, s, probe12, func(st State) { seen = append(seen, st) }, "ru", "1.0.0", o)
+	c := New(e, s, probe12, func(st State) { seen = append(seen, st) }, "ru", "1.0.0", withKeys(o))
 	return c, &seen
 }
 
@@ -263,18 +284,29 @@ func TestNewLinkShowsReadyWithMaskOnly(t *testing.T) {
 
 func TestBrokenLinkShowsError(t *testing.T) {
 	c, _ := newCtl(&fakeEngine{}, &fakeStatus{st: &proto.StatusResponse{Status: "NeedsLogin"}})
-	c.OnLink(context.Background(), "jetbox://connect#k=not-a-uuid")
+	c.OnLink(context.Background(), linktest.Sign("jetbox://connect#k=not-a-uuid"))
 	if st := c.State(); st.Screen != ScreenError || st.ErrorKind != "LinkBroken" || st.CanRetry {
 		t.Fatalf("%+v", st)
 	}
 }
 
-func TestForeignLinkIgnored(t *testing.T) {
+// Хост ссылки любой (решение владельца 26.11.2026): подписанная с чужого хоста — «Ваш JetBox»;
+// без подписи — «не от JetBox»; без ключа — не наша, экран не меняется.
+func TestAnyHostLink(t *testing.T) {
 	c, _ := newCtl(&fakeEngine{}, &fakeStatus{st: &proto.StatusResponse{Status: "NeedsLogin"}})
 	c.Init(context.Background())
-	c.OnLink(context.Background(), "https://example.com/connect#k="+key)
+	c.OnLink(context.Background(), "https://example.com/page#section")
 	if st := c.State(); st.Screen != ScreenNoBox {
-		t.Fatalf("%+v", st)
+		t.Fatalf("без ключа: %+v", st)
+	}
+	c.OnLink(context.Background(), "https://example.com/connect#k="+key)
+	if st := c.State(); st.ErrorKind != "LinkUnsigned" {
+		t.Fatalf("без подписи: %+v", st)
+	}
+	c.Dismiss()
+	c.OnLink(context.Background(), linktest.Sign("https://example.com/connect#k="+key))
+	if st := c.State(); st.Screen != ScreenReady {
+		t.Fatalf("подписанная: %+v", st)
 	}
 }
 
@@ -676,7 +708,7 @@ func TestProbeThrottled(t *testing.T) {
 	e := &fakeEngine{box: flow.Box{Name: "Demo"}, hasBox: true}
 	c := New(e, &fakeStatus{st: connected()},
 		func(context.Context, string) (time.Duration, error) { calls++; return time.Millisecond, nil },
-		func(State) {}, "ru", "1.0.0")
+		func(State) {}, "ru", "1.0.0", withKeys(Options{}))
 	c.Init(context.Background())
 	c.Refresh(context.Background())
 	c.Refresh(context.Background())
@@ -820,7 +852,7 @@ func TestOnChangeNeverGoesBack(t *testing.T) {
 			bad.Store(true)
 		}
 		last = st.Seq
-	}, "ru", "1.0.0")
+	}, "ru", "1.0.0", withKeys(Options{}))
 	var wg sync.WaitGroup
 	for i := 0; i < 20; i++ {
 		wg.Add(1)
@@ -897,18 +929,38 @@ func TestStatusTimeoutKeepsScreen(t *testing.T) {
 	}
 }
 
-// Ссылка с m вне маски — экран «не на сервер JetBox» до вопроса о замене; в службу не идём.
-func TestForeignManagementLinkBeforeSwitchQuestion(t *testing.T) {
+// Ссылка без верной подписи — «Ссылка не от JetBox» до вопроса о замене; в службу не идём.
+func TestUnsignedLinkBeforeSwitchQuestion(t *testing.T) {
 	e := &fakeEngine{box: flow.Box{Identity: "netbird.jet-net.net|old-exit", Name: "Старый"}, hasBox: true}
 	c, _ := newCtl(e, &fakeStatus{st: connected()})
-	c.OnLink(context.Background(), "jetbox://connect/#k="+key+"&m=https%3A%2F%2Fevil.example&e=sv-demo-exit&n=Demo")
-	st := c.State()
-	if st.Screen != ScreenError || st.ErrorKind != "LinkForeign" || st.CanRetry || len(e.calls) != 0 {
-		t.Fatalf("%+v %v", st, e.calls)
+	plain := "jetbox://connect/#k=" + key + "&m=https%3A%2F%2Fnetbird.jet-net.net&e=sv-demo-exit&n=Demo"
+	for _, raw := range []string{plain, demoLink + "&x=0", demoLink + "&s=AAAA"} {
+		c.Dismiss()
+		c.OnLink(context.Background(), raw)
+		st := c.State()
+		if st.Screen != ScreenError || st.ErrorKind != "LinkUnsigned" || st.CanRetry || len(e.calls) != 0 {
+			t.Fatalf("%q: %+v %v", raw, st, e.calls)
+		}
+		c.Connect(context.Background())
+		if len(e.calls) != 0 {
+			t.Fatalf("подключение по неподписанной ссылке: %v", e.calls)
+		}
 	}
-	c.Connect(context.Background())
-	if len(e.calls) != 0 {
-		t.Fatalf("подключение по чужой ссылке: %v", e.calls)
+	// Боевые ключи (по умолчанию) тестовую подпись не принимают.
+	prod := New(&fakeEngine{}, &fakeStatus{st: connected()}, probe12, func(State) {}, "ru", "1.0.0")
+	prod.OnLink(context.Background(), demoLink)
+	if st := prod.State(); st.ErrorKind != "LinkUnsigned" {
+		t.Fatalf("боевые ключи: %+v", st)
+	}
+}
+
+// Подписанная ссылка на любой сервер — обычный путь (вопрос о замене), маски нет.
+func TestSignedLinkAnyServer(t *testing.T) {
+	e := &fakeEngine{box: flow.Box{Identity: "netbird.jet-net.net|old-exit", Name: "Старый"}, hasBox: true}
+	c, _ := newCtl(e, &fakeStatus{st: connected()})
+	c.OnLink(context.Background(), linktest.Sign("jetbox://connect/#k="+key+"&m=https%3A%2F%2Fmgmt.other.example&e=sv-x&n=Demo"))
+	if st := c.State(); st.Screen != ScreenSwitch {
+		t.Fatalf("%+v", st)
 	}
 }
 
