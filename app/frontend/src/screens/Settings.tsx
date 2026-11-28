@@ -111,6 +111,8 @@ export function Settings({ s, onClose, onAbout }: { s: State; onClose: () => voi
         )}
         <Row label={t(s.lang, "settings.version")} value={s.version} />
         <hr />
+        <Row label={t(s.lang, "help.row")} onClick={() => send("openHelp")} />
+        <hr />
         <Row label={t(s.lang, "about.title")} onClick={onAbout} />
       </Section>
     </Page>

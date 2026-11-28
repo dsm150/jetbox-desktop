@@ -123,6 +123,13 @@ func newTray(app *application.App, b *bridge, lang string) *tray {
 		}()
 	})
 	menu.Add(tr(lang, "open")).OnClick(func(*application.Context) { b.showWindow() })
+	// «Помощь» — окно сразу на «Напишите нам».
+	menu.Add(tr(lang, "help")).OnClick(func(*application.Context) {
+		go func() {
+			b.showWindow()
+			b.exec("openHelp", "")
+		}()
+	})
 	menu.AddSeparator()
 	// «Выход» во время действия отменяет его и ждёт отката (не на главном потоке).
 	menu.Add(tr(lang, "quit")).OnClick(func(*application.Context) { go b.quit() })

@@ -251,3 +251,20 @@ button.row[role="switch"]:focus-visible { outline: 2px solid var(--blue); outlin
 .field-error { color: var(--danger); font-size: 13px; }
 .dock.nobox .link { margin-top: 8px; font-weight: 600; }
 .selectable { user-select: text; -webkit-user-select: text; }
+/* «Напишите нам» и капсула «DNS мимо JetBox». */
+.help-form { display: flex; flex-direction: column; gap: 10px; }
+.help-form > .section { margin: 0; }
+.help-form > .primary { width: 100%; }
+.help-field textarea { font: inherit; font-size: 15px; color: var(--fg); background: var(--card); border: 1px solid var(--line);
+  border-radius: 10px; padding: 10px 12px; resize: vertical; min-height: 110px; user-select: text; -webkit-user-select: text; }
+.help-field textarea:focus { outline: 2px solid color-mix(in srgb, var(--blue) 55%, transparent); outline-offset: 0; border-color: var(--blue); }
+.help-field textarea[aria-invalid="true"] { border-color: var(--danger); }
+.help-note { font-size: 13px; margin: 0; }
+.help-diag { max-height: 220px; overflow: auto; margin: 0; }
+.help-done { display: flex; flex-direction: column; gap: 10px; padding: 8px 4px; font-size: 15px; }
+.dns-warn { margin: 10px 16px 0; padding: 10px 14px; border-radius: 14px; text-align: center; font-size: 13px;
+  background: color-mix(in srgb, var(--warn) 14%, transparent); border: 1px solid color-mix(in srgb, var(--warn) 45%, transparent); }
+.dns-warn-text { margin: 0 0 4px; color: var(--fg); }
+.dns-fix { text-align: left; margin-top: 8px; max-height: 120px; overflow-y: auto; padding-right: 4px; }
+.dns-fix p { margin: 0 0 6px; }
+.dns-fix ul { margin: 0 0 6px; padding-left: 18px; display: grid; gap: 4px; }

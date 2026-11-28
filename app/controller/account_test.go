@@ -35,6 +35,19 @@ type fakeCabinet struct {
 	revokeErr error
 	deleteErr error
 	tokens    []string // Bearer, с которыми звали revoke/delete
+
+	supportReply cabinetapi.SupportReply
+	supportErr   error
+	supportReqs  []cabinetapi.SupportRequest
+}
+
+func (f *fakeCabinet) Support(_ context.Context, token string, req cabinetapi.SupportRequest) (cabinetapi.SupportReply, error) {
+	f.note("support")
+	f.mu.Lock()
+	f.tokens = append(f.tokens, token)
+	f.supportReqs = append(f.supportReqs, req)
+	f.mu.Unlock()
+	return f.supportReply, f.supportErr
 }
 
 func (f *fakeCabinet) note(s string) {

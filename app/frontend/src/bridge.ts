@@ -6,7 +6,8 @@ export type Cmd =
   | "chooseExit" | "noExit" | "changeExit" | "skipExit" | "toggle" | "forget" | "uninstall" | "dismiss" | "openPrivacy" | "openSite"
   | "setAutostart" | "setAutoConnect"
   | "loginStart" | "loginCancel" | "loginEmail" | "loginCode" | "loginResend" | "loginChangeEmail"
-  | "signOut" | "deleteAccount" | "openAccountDelete" | "openSupport";
+  | "signOut" | "deleteAccount" | "openAccountDelete" | "openSupport"
+  | "openHelp" | "closeHelp" | "sendHelp" | "copyDiagnostics";
 
 export function send(cmd: Cmd, arg = ""): void {
   void Events.Emit("jetbox:cmd", { cmd, arg });

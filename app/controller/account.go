@@ -4,11 +4,13 @@ import (
 	"context"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/dsm150/jetbox-desktop/core/cabinetapi"
 	"github.com/dsm150/jetbox-desktop/core/flow"
 	"github.com/dsm150/jetbox-desktop/core/jetboxlink"
+	"github.com/dsm150/jetbox-desktop/core/support"
 )
 
 // Cabinet — API приложения в Кабинете (core/cabinetapi.Client).
@@ -17,6 +19,8 @@ type Cabinet interface {
 	Verify(ctx context.Context, email, code string) (cabinetapi.Login, error)
 	Revoke(ctx context.Context, token string) error
 	DeleteAccount(ctx context.Context, token string) error
+	// Support — «Помощь»: сообщение в чат поддержки; ответ — обещание срока ответа.
+	Support(ctx context.Context, token string, req cabinetapi.SupportRequest) (cabinetapi.SupportReply, error)
 }
 
 // resendCooldown — новый код не чаще (EmailLoginForm Android: 60 с).
@@ -51,6 +55,12 @@ func (c *Controller) settleToken(before flow.Box, hadBefore bool, link jetboxlin
 	case token != "":
 		if err := c.tokens.Save(token); err != nil {
 			c.logf("app token: не сохранён (%v): «Выйти» будет только на этом компьютере", err)
+		}
+		c.mu.Lock()
+		mask := c.pendingMask
+		c.mu.Unlock()
+		if err := c.emailMask.Save(mask); err != nil {
+			c.logf("почта для диагностики: не сохранена: %v", err)
 		}
 	case hadBefore && flow.SameConnection(before, link):
 		return
@@ -287,6 +297,9 @@ func (c *Controller) LoginCode(ctx context.Context, input string) {
 	if stale {
 		return // ушли с экрана (ссылка из ОС, «Отмена») — ответ не нужен
 	}
+	c.mu.Lock()
+	c.pendingMask = support.MaskEmail(l.Email)
+	c.mu.Unlock()
 	c.handleLink(ctx, "", p, out, login.AppToken)
 }
 
@@ -410,4 +423,38 @@ func (c *Controller) tokenUnreadable(op string, err error) {
 		clearError(s)
 		s.Screen, s.ErrorOp, s.ErrorKind, s.ErrorDetail = ScreenError, op, "TokenUnreadable", err.Error()
 	})
+}
+
+// TextStore — одна строка в файле настроек: маска почты входа (`ab***@домен`, полный адрес не
+// хранится), адрес поддержки из ответа Кабинета.
+type TextStore interface {
+	Load() string
+	Save(mask string) error
+}
+
+// MemoryText — TextStore в памяти (тесты, сборки без файла настроек).
+type MemoryText struct {
+	mu   sync.Mutex
+	mask string
+}
+
+func (m *MemoryText) Load() string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.mask
+}
+
+func (m *MemoryText) Save(mask string) error {
+	m.mu.Lock()
+	m.mask = mask
+	m.mu.Unlock()
+	return nil
+}
+
+// EmailMask — маска почты входа, если компьютер вошёл по почте; иначе пусто.
+func (c *Controller) EmailMask() string {
+	if !c.State().HasAppToken {
+		return ""
+	}
+	return c.emailMask.Load()
 }

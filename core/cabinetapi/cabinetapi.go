@@ -12,7 +12,10 @@
 //   - POST device/revoke, Bearer app_token, тело {} → 200 (и повтор погашенным токеном); 401 bad_token;
 //     429; 502;
 //   - POST account/delete, Bearer app_token, тело {} → 200; 401 unauthorized;
-//     409 {"error":"last_owner","support":…}; 429; 502.
+//     409 {"error":"last_owner","support":…}; 429; 502;
+//   - POST support, Bearer app_token, {"message","diagnostics","platform","version","lang"} →
+//     200 {"ok":true,"promise"}; 401 bad_token; 413 too_long; 429 rate_limited + retry_after
+//     (спека VPN_Box 2026-11-28-app-help-and-dns-check-design.md §3а).
 //
 // Почта, код и токен — секреты для журнала: в тексты ошибок пакета не попадают (там только код
 // ответа и вид сбоя сети). Пакет ничего не пишет в журнал сам.
@@ -53,13 +56,14 @@ const (
 	KindUnauthorized                 // 401 у запроса с токеном — токен неизвестен или погашен
 	KindLastOwner                    // 409 last_owner — единственный владелец (Support)
 	KindUnexpected                   // прочие коды и кривой ответ
+	KindTooLong                      // 413 too_long — сообщение в поддержку длиннее предела
 )
 
 var kindNames = map[Kind]string{
 	KindNetwork: "Network", KindBadRequest: "BadRequest", KindBadCode: "BadCode", KindExpired: "Expired",
 	KindUsed: "Used", KindDeviceLimit: "DeviceLimit", KindNotAvailable: "NotAvailable", KindTooMany: "TooMany",
 	KindUnavailable: "Unavailable", KindUnauthorized: "Unauthorized", KindLastOwner: "LastOwner",
-	KindUnexpected: "Unexpected",
+	KindUnexpected: "Unexpected", KindTooLong: "TooLong",
 }
 
 func (k Kind) String() string {
@@ -79,6 +83,8 @@ type Error struct {
 	Support string
 	// Net — вид сбоя сети (тип ошибки Go и таймаут), без адреса и тела.
 	Net string
+	// RetryAfter — секунды из 429 retry_after (support); 0 — Кабинет не сказал.
+	RetryAfter int
 }
 
 func (e *Error) Error() string {

@@ -8,6 +8,7 @@ import { Header } from "./Header";
 import { Chevron, House } from "./Icons";
 import { exitText } from "./exitText";
 import { Shield, type ShieldPhase } from "./Shield";
+import { DnsBypass } from "./Help";
 
 // Главный экран — как у JetBox iOS/Android: шапка (знак JetBox и настройки), щит-кнопка, состояние,
 // внизу панель дома с цифрами. Подробности (выход в интернет, трафик) раскрываются по нажатию на панель.
@@ -47,6 +48,7 @@ export function Home({ s, onSettings }: { s: State; onSettings: () => void }) {
               : t(s.lang, "home.disconnected")}
       </h1>
       {p.needsLink && <p className="muted center-text">{t(s.lang, "home.needsLink")}</p>}
+      <DnsBypass s={s} />
       <div className="spacer" />
       <section className="dock">
         <button className="dock-head" onClick={() => setDetails(!details)} aria-expanded={details}>

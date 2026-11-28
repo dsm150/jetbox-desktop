@@ -83,6 +83,9 @@ type Panel struct {
 	ExitDown bool `json:"exitDown"`
 	// CanChangeExit — выходов больше одного: в подробностях ссылка «Сменить».
 	CanChangeExit bool `json:"canChangeExit"`
+	// DNS — исход проверки «DNS мимо JetBox» (core/dnscheck.Result): "bypass" — капсула
+	// «DNS идёт мимо JetBox»; ok, old-box, no-answer, skipped (без выхода), "" — ничего не показываем.
+	DNS string `json:"dns"`
 }
 
 // ExitCandidate — выход на экране «Выберите выход».
@@ -91,7 +94,8 @@ type ExitCandidate struct {
 	Active bool   `json:"active"` // ядро включило его сейчас
 }
 
-// Autostart — «Запускать JetBox при входе»: Supported — ОС умеет (сейчас Windows), иначе строка скрыта.
+// Autostart — «Запускать JetBox при входе»: Supported — ОС умеет (Windows — HKCU Run, macOS — LaunchAgent
+// из .pkg через launchctl enable/disable), иначе строка скрыта.
 type Autostart struct {
 	Supported bool `json:"supported"`
 	Enabled   bool `json:"enabled"`
@@ -129,4 +133,6 @@ type State struct {
 	HasAppToken bool `json:"hasAppToken"`
 	// Support — адрес поддержки из 409 last_owner («Удалить аккаунт»).
 	Support string `json:"support"`
+	// Help — экран «Напишите нам» («Помощь» в трее и «Настройках»).
+	Help HelpState `json:"help"`
 }

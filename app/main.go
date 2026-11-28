@@ -22,6 +22,7 @@ import (
 	"github.com/dsm150/jetbox-desktop/core/apptoken"
 	"github.com/dsm150/jetbox-desktop/core/cabinetapi"
 	"github.com/dsm150/jetbox-desktop/core/daemonclient"
+	"github.com/dsm150/jetbox-desktop/core/dnscheck"
 	"github.com/dsm150/jetbox-desktop/core/flow"
 	"github.com/dsm150/jetbox-desktop/core/homeprobe"
 	"github.com/dsm150/jetbox-desktop/core/netcheck"
@@ -82,6 +83,7 @@ func newCabinet(lang string) *cabinetapi.Client {
 	if runtime.GOOS == "darwin" {
 		name, os = "JetBox-Mac", "macos"
 	}
+	// version без сборки — как было (Кабинет видит его в User-Agent); сборка — в support.version.
 	return &cabinetapi.Client{
 		UserAgent:  name + "/" + version,
 		Platform:   os,
@@ -103,8 +105,8 @@ func main() {
 	lang := systemLang()
 	args := os.Args[1:]
 	argLink := linkFromArgs(args)
-	log.Printf("start: version=%s os=%s/%s lang=%s args=%q",
-		version, runtime.GOOS, runtime.GOARCH, lang, redactArgs(args))
+	log.Printf("start: version=%s build=%s os=%s/%s (%s) lang=%s args=%q",
+		version, build, runtime.GOOS, runtime.GOARCH, osVersion(), lang, redactArgs(args))
 
 	client, err := daemonclient.Dial(platform.DaemonAddr)
 	if err != nil {
@@ -175,11 +177,21 @@ func main() {
 	})
 
 	b.attach(app, win)
-	ctl := controller.New(engine, client, probe, b.publish, lang, version, controller.Options{
+	dns := dnscheck.New()
+	var ctl *controller.Controller
+	ctl = controller.New(engine, client, probe, b.publish, lang, version, controller.Options{
 		OtherVPN: det.Hook(),
 		Cabinet:  newCabinet(lang),
 		Tokens:   apptoken.New(apptoken.Dir()),
 		Logf:     log.Printf,
+		DNSCheck: func(ctx context.Context, ip string) string {
+			return string(dns.Check(ctx, homeprobe.AddrFor(ip)))
+		},
+		Network: func() string { return dnscheck.LocalNetwork(platform.InterfaceName) },
+		Help: helpOptions(func() *controller.Controller { return ctl }, engine.Box,
+			func(u string) error { return app.Browser.OpenURL(u) }),
+		EmailMask:    newTextFile(settingsDir(), "account.json", "email_mask"),
+		SupportEmail: newTextFile(settingsDir(), "support.json", "support_email"),
 	})
 	b.ctl = ctl
 	b.tray = newTray(app, b, lang)

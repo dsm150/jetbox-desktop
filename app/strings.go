@@ -13,6 +13,7 @@ var trayRU = map[string]string{
 	"turnOn":     "Включить защиту",
 	"turnOff":    "Выключить защиту",
 	"open":       "Открыть JetBox",
+	"help":       "Помощь",
 	"quit":       "Выход",
 }
 
@@ -27,6 +28,7 @@ var trayEN = map[string]string{
 	"turnOn":     "Turn protection on",
 	"turnOff":    "Turn protection off",
 	"open":       "Open JetBox",
+	"help":       "Help",
 	"quit":       "Quit",
 }
 

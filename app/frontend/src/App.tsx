@@ -8,6 +8,7 @@ import { AccountDeleted, ChooseExit, ErrorScreen, OtherVPN, ServiceMissing, Swit
 import { Login } from "./screens/Login";
 import { About } from "./screens/About";
 import { Settings } from "./screens/Settings";
+import { Help } from "./screens/Help";
 
 export default function App() {
   const [s, setS] = useState<State | null>(null);
@@ -39,6 +40,10 @@ export default function App() {
   }, [pageAllowed]);
 
   if (!s) return <div className="screen" />;
+  // «Напишите нам» — поверх дома, «не подключён», входа и «служба не отвечает» (открывается и из
+  // трея). Пришла ссылка, ошибка, выбор выхода — они важнее: «Помощь» вернётся, когда закроются.
+  const helpOver = ["home", "nobox", "login", "service-missing", "account-deleted"].includes(s.screen);
+  if (s.help.open && helpOver) return <Help s={s} />;
   if (page === "about" && pageAllowed) return <About s={s} onBack={() => setPage("settings")} />;
   if (page === "settings" && pageAllowed) {
     return <Settings s={s} onClose={() => setPage(null)} onAbout={() => setPage("about")} />;

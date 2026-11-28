@@ -36,6 +36,26 @@ export interface Panel {
   exitDown: boolean;
   /** Выходов больше одного — ссылка «Сменить». */
   canChangeExit: boolean;
+  /** Проверка «DNS мимо JetBox»: "bypass" — капсула; "ok", "old-box", "no-answer", "skipped" (без выхода), "" — ничего. */
+  dns: string;
+}
+
+/** «Напишите нам» («Помощь» в трее и «Настройках»). */
+export interface Help {
+  open: boolean;
+  sending: boolean;
+  /** Ушло в чат поддержки Кабинета; promise — обещание срока ответа (пусто — текст по умолчанию). */
+  sent: boolean;
+  promise: string;
+  /** Ушли в письмо: почтовая программа открыта (mailFailed — не открылась). */
+  mail: boolean;
+  mailFailed: boolean;
+  address: string;
+  /** "rate-limited" | "too-long" | "empty" | "" */
+  error: string;
+  retryAt: number;
+  /** Ровно тот текст, что уйдёт. */
+  diagnostics: string;
 }
 
 export interface ExitCandidate {
@@ -61,7 +81,7 @@ export interface State {
   noExit: boolean;
   /** «Подключаться автоматически» — из коробки; без коробки false (строка скрыта). */
   autoConnect: boolean;
-  /** «Запускать JetBox при входе»: supported=false — ОС не наша забота (macOS), строка скрыта. */
+  /** «Запускать JetBox при входе»: supported=false — ОС этого не умеет (или JetBox поставлен не установщиком), строка скрыта. */
   autostart: { supported: boolean; enabled: boolean };
   candidates: ExitCandidate[] | null;
   errorKind: string;
@@ -79,4 +99,5 @@ export interface State {
   hasAppToken: boolean;
   /** Адрес поддержки из отказа «единственный владелец». */
   support: string;
+  help: Help;
 }

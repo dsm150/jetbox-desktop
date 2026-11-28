@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"log"
 	"runtime"
-	"strings"
 	"sync"
 	"time"
 
@@ -343,6 +342,11 @@ func (b *bridge) onCmd(e *application.CustomEvent) {
 	case "openAccountDelete":
 		// «Удалить аккаунт» без токена (подключение по ссылке) — веб-страница Кабинета.
 		_ = b.app.Browser.OpenURL(jetboxlink.AccountDeleteURL)
+	case "copyDiagnostics":
+		// Полный текст диагностики — в буфер обмена (письмо mailto вмещает не весь).
+		if d := b.ctl.State().Help.Diagnostics; d != "" {
+			b.app.Clipboard.SetText(d)
+		}
 	case "openSupport":
 		// «Написать» при 409 last_owner: адрес — из ответа Кабинета (State.Support), не из окна.
 		if addr := b.ctl.State().Support; supportAddr(addr) {
@@ -453,14 +457,26 @@ func (b *bridge) dispatch(ctx context.Context, cmd, arg string) {
 		}
 	case "dismiss":
 		c.Dismiss()
+	case "openHelp":
+		c.OpenHelp(ctx)
+	case "closeHelp":
+		c.CloseHelp()
+	case "sendHelp": // arg: «1»/«0» (приложить диагностику) + текст; текст в журнал не пишется
+		attach, msg := helpArg(arg)
+		c.SendHelp(ctx, msg, attach)
 	}
 }
 
-// supportAddr — адрес поддержки годится для mailto: одна почта без пробелов, двоеточий и
-// параметров (поле приходит из сети).
-func supportAddr(addr string) bool {
-	return addr != "" && controller.ValidEmail(addr) && !strings.ContainsAny(addr, ":?&#/\\<>\"'")
+// helpArg — «Отправить»: первый символ — приложить диагностику («1»), дальше текст.
+func helpArg(arg string) (attach bool, msg string) {
+	if arg == "" {
+		return false, ""
+	}
+	return arg[0] == '1', arg[1:]
 }
+
+// supportAddr — адрес поддержки годится для mailto (поле приходит из сети).
+func supportAddr(addr string) bool { return controller.ValidSupportAddress(addr) }
 
 // pollForever — панель дома: опрос службы раз в 3 с.
 func (b *bridge) pollForever() {

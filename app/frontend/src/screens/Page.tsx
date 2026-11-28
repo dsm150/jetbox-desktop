@@ -6,7 +6,7 @@ import { Chevron } from "./Icons";
 export function Page({ title, back, close, children }: {
   title: string;
   back?: { label: string; onClick: () => void };
-  close?: { label: string; onClick: () => void };
+  close?: { label: string; onClick: () => void; disabled?: boolean };
   children: ReactNode;
 }) {
   return (
@@ -19,7 +19,7 @@ export function Page({ title, back, close, children }: {
         </span>
         <h1 className="page-title">{title}</h1>
         <span className="page-slot end">
-          {close && <button className="capsule" onClick={close.onClick}>{close.label}</button>}
+          {close && <button className="capsule" onClick={close.onClick} disabled={close.disabled}>{close.label}</button>}
         </span>
       </header>
       <div className="page-body">{children}</div>

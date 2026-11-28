@@ -12,7 +12,7 @@ APP="$ROOT/app"
 OUT="$ROOT/build-out"
 # Воспроизводимость (локально = CI, одинаковые sha256): -trimpath и -buildvcs=false убирают пути и метку
 # коммита, -buildid= — идентификатор сборки, Go — ровно версия из строки toolchain в go.mod.
-LDFLAGS="-s -w -buildid= -X main.version=$VERSION"
+LDFLAGS="-s -w -buildid= -X main.version=$VERSION -X main.build=$BUILD"
 GOTOOLCHAIN=$(sed -n 's/^toolchain \(go[0-9.]*\)$/\1/p' "$ROOT/go.mod")
 [ -n "$GOTOOLCHAIN" ] || { echo "в go.mod нет строки toolchain goX.Y.Z" >&2; exit 1; }
 export GOTOOLCHAIN

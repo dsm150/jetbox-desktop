@@ -63,6 +63,16 @@ type Options struct {
 	Tokens apptoken.Store
 	// Logf — журнал действий с Кабинетом (без почты, кода и токена); nil — молча.
 	Logf func(format string, args ...any)
+	// DNSCheck — проверка «DNS идёт мимо JetBox» (core/dnscheck); nil — не проверять.
+	DNSCheck DNSCheckFunc
+	// Network — отпечаток локальной сети (dnscheck.LocalNetwork): смена — перепроверка DNS.
+	Network func() string
+	// Help — «Помощь»: диагностика, тема письма, почтовая программа.
+	Help HelpOptions
+	// EmailMask — маска почты входа (`ab***@домен`) для диагностики; nil — в памяти.
+	EmailMask TextStore
+	// SupportEmail — адрес поддержки из последнего ответа support Кабинета; nil — в памяти.
+	SupportEmail TextStore
 }
 
 const probeEvery = 10 * time.Second
@@ -108,6 +118,23 @@ type Controller struct {
 	since        time.Time // «в сети с» по нашим часам; ноль — не в сети
 	observed     bool      // служба уже ответила хотя бы раз
 	failsRow     int       // опросов подряд, на которые служба не ответила
+	panelIP      string    // адрес пира коробки по последнему опросу
+
+	dnsCheck     DNSCheckFunc
+	dnsResult    string    // исход последней проверки DNS (dnscheck.Result)
+	dnsIP        string    // для какого дома
+	dnsAt        time.Time // когда
+	dnsRunning   bool
+	network      func() string // отпечаток локальной сети; nil — не следим
+	netFP        string
+	netSeen      bool
+	netChangedAt time.Time // сеть сменилась; ноль — нет
+
+	help         HelpOptions
+	emailMask    TextStore
+	supportEmail TextStore
+	// pendingMask — маска почты последнего входа по коду: сохраняется вместе с его токеном.
+	pendingMask string
 
 	notifyMu sync.Mutex // доставка onChange строго по возрастанию Seq
 	sent     uint64
@@ -131,9 +158,15 @@ func New(eng Engine, status Statuser, probe ProbeFunc, onChange func(State), lan
 	if o.Logf == nil {
 		o.Logf = func(string, ...any) {}
 	}
+	if o.EmailMask == nil {
+		o.EmailMask = &MemoryText{}
+	}
+	if o.SupportEmail == nil {
+		o.SupportEmail = &MemoryText{}
+	}
 	return &Controller{
 		eng: eng, status: status, probe: probe, onChange: onChange, otherVPN: o.OtherVPN, now: o.Now, linkKeys: o.LinkKeys,
-		cabinet: o.Cabinet, tokens: o.Tokens, logf: o.Logf,
+		cabinet: o.Cabinet, tokens: o.Tokens, logf: o.Logf, dnsCheck: o.DNSCheck, network: o.Network, help: o.Help, emailMask: o.EmailMask, supportEmail: o.SupportEmail,
 		st: State{Lang: lang, Version: version, Screen: ScreenNoBox, Panel: Panel{HomeMs: -1},
 			LoginAvailable: o.Cabinet != nil},
 	}
@@ -807,6 +840,8 @@ func (c *Controller) Refresh(ctx context.Context) {
 		}
 		c.update(func(s *State) {
 			c.since, c.exitWait, c.exitWas = time.Time{}, time.Time{}, ""
+			c.panelIP = ""
+			c.dnsShownLocked(false, "")
 			s.Panel = Panel{HomeMs: -1}
 			if s.Screen == ScreenHome || s.Screen == ScreenNoBox {
 				s.Screen = ScreenServiceMissing
@@ -859,7 +894,15 @@ func (c *Controller) Refresh(ctx context.Context) {
 		homeMs = prev
 	}
 
+	connected := false
+	fp := ""
+	if c.network != nil {
+		fp = c.network()
+	}
 	c.update(func(s *State) {
+		if c.network != nil {
+			c.noteNetworkLocked(fp)
+		}
 		p := Panel{
 			ServiceUp: true, ServiceState: snap.State, Connected: snap.Connected, Relayed: snap.Relayed,
 			RxBytes: snap.RxBytes, TxBytes: snap.TxBytes, HomeMs: homeMs, NeedsLink: needsLink(snap.State),
@@ -907,11 +950,20 @@ func (c *Controller) Refresh(ctx context.Context) {
 		if !c.since.IsZero() {
 			p.SinceUnix = c.since.Unix()
 		}
+		c.panelIP = snap.BoxIP
+		// Без выхода (x=0 или «Без выхода») DNS не проверяем: капсулы нет, в диагностике skipped.
+		noExit := p.Connected && (p.NoExit || s.NoExit) // withoutExit по новой панели
+		p.DNS = c.dnsShownLocked(p.Connected && !noExit, snap.BoxIP)
+		if noExit {
+			p.DNS = DNSSkipped
+		}
+		connected = p.Connected && !noExit
 		s.Panel = p
 		if s.Screen == ScreenServiceMissing && c.pending == nil {
 			s.Screen = restOf(has)
 		}
 	})
+	c.maybeCheckDNS(connected, snap.BoxIP)
 	if has && snap.State == "Connected" && exitDiffers(box, snap.ExitID, nets) {
 		c.mu.Lock()
 		due := c.now().Sub(c.lastSync) >= reconcileEvery
